@@ -18,7 +18,7 @@ GIGAAM_V3_HF_ID = "ai-sage/GigaAM-v3"
 # Immutable revision already installed in production; checkpoints must not refer
 # to a branch that can change underneath otherwise identical requests.
 GIGAAM_V3_REVISION = "7655ad717f8122257385bb4b2f373db3697e8680"
-GIGAAM_ADAPTER_VERSION = "bounded-turns-v2"
+GIGAAM_ADAPTER_VERSION = "bounded-turns-v3"
 MIN_DECODER_SAMPLES = 3200
 SAMPLE_RATE = 16000
 MAX_CHUNK_SAMPLES = 20 * SAMPLE_RATE
@@ -132,9 +132,21 @@ class GigaAMChunkPlan:
             regions = get_speech_timestamps(audio[:limit], VadOptions(**options))
         else:
             regions = [{"start": 0, "end": limit}]
-        chunks = [(start, min(start + MAX_CHUNK_SAMPLES, region["end"]))
-                  for region in regions
-                  for start in range(region["start"], region["end"], MAX_CHUNK_SAMPLES)]
+        chunks = []
+        # The decoder can return only the last utterance across a quiet pause.
+        # Split between voiced frames without dropping samples, even with VAD off.
+        frame = SAMPLE_RATE // 100
+        for region in regions:
+            for start in range(region['start'], region['end'], MAX_CHUNK_SAMPLES):
+                end = min(start + MAX_CHUNK_SAMPLES, region['end'])
+                frames = audio[start:start + (end - start) // frame * frame].reshape(-1, frame)
+                voiced = np.flatnonzero(np.max(np.abs(frames), axis=1) >= 0.01)
+                previous = start
+                for i in np.flatnonzero(np.diff(voiced) > 40):  # 400 ms below -40 dBFS
+                    boundary = start + int(voiced[i] + 1 + voiced[i + 1]) * frame // 2
+                    chunks.append((previous, boundary))
+                    previous = boundary
+                chunks.append((previous, end))
         return chunks[:max_chunks] if max_chunks is not None else chunks
 
     @property

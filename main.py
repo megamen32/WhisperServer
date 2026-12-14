@@ -1532,8 +1532,7 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                             response_queue.put(payload)
                 return decoded_segments, decoded_words, info
 
-            chunked = (model_name == 'gigaam-v3' and getattr(model, 'supports_audio_chunks', False)
-                       and (vad_filter or diarize))
+            chunked = model_name == 'gigaam-v3' and getattr(model, 'supports_audio_chunks', False)
             if chunked:
                 from gigaam_backend import GigaAMChunkPlan, GIGAAM_ADAPTER_VERSION
                 model_revision = model.checkpoint_revision
