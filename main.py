@@ -266,7 +266,7 @@ _webui_sessions = {}
 
 # Job state is file-backed; configure this path on persistent storage.
 WEBUI_JOB_DIR = Path(os.getenv("WEBUI_JOB_DIR", "whisper_cache/webui_jobs"))
-WEBUI_MAX_FILE_BYTES = int(os.getenv("WEBUI_MAX_FILE_BYTES", str(256 * 1024 * 1024)))
+WEBUI_MAX_FILE_BYTES = int(os.getenv("WEBUI_MAX_FILE_BYTES", str(2 * 1024 ** 3)))
 WEBUI_MAX_CHUNK_BYTES = 2 * 1024 * 1024
 WEBUI_MAX_SPOOL_BYTES = int(os.getenv("WEBUI_MAX_SPOOL_BYTES", str(2 * 1024 ** 3)))
 _job_tasks = set()
@@ -2955,10 +2955,17 @@ async def web_jobs_create(request: Request):
         data = await request.json()
         filename, size, model, diarize = (data.get(k) for k in ('filename', 'size', 'model', 'diarize'))
         request_id = data.get('client_request_id')
-        if (not isinstance(filename, str) or not filename or len(filename) > 255 or
-            type(size) is not int or not 0 < size <= WEBUI_MAX_FILE_BYTES or
-            not isinstance(model, str) or model not in MODEL_PRIORITY or type(diarize) is not bool):
-            raise ValueError('Invalid job settings')
+        invalid = []
+        if not isinstance(filename, str) or not filename or len(filename) > 255:
+            invalid.append('filename must be a non-empty string of at most 255 characters')
+        if type(size) is not int or not 0 < size <= WEBUI_MAX_FILE_BYTES:
+            invalid.append(f'size must be an integer from 1 to {WEBUI_MAX_FILE_BYTES} bytes')
+        if not isinstance(model, str) or model not in MODEL_PRIORITY:
+            invalid.append(f'model must be one of: {", ".join(MODEL_PRIORITY)}')
+        if type(diarize) is not bool:
+            invalid.append('diarize must be a boolean')
+        if invalid:
+            raise ValueError('Invalid job settings: ' + '; '.join(invalid))
         if 'client_request_id' in data and (not isinstance(request_id, str) or not request_id.strip() or len(request_id.encode('utf-8')) > 128):
             raise ValueError('client_request_id must be a nonempty string of at most 128 bytes')
         settings = dict(filename=filename, size=size, model=model, diarize=diarize, desired_diarize=diarize)

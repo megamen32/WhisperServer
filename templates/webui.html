@@ -508,7 +508,7 @@
                     или <span class="button-link" id="select-file-button">нажмите, чтобы выбрать файл</span><br>
                     <span class="paste-hint">или скопируйте файл и нажмите ⌘V / Ctrl+V</span>
                 </p>
-                <input type="file" id="file-input" accept="audio/*" />
+                <input type="file" id="file-input" accept="audio/*,video/*" />
             </div>
             <button type="button" class="action record-button" id="record-button" aria-pressed="false">🎙 Записать с микрофона</button>
             <div class="controls">
@@ -1799,6 +1799,10 @@
                 await createPendingJob(pending, durable);
             } catch (error) {
                 if (durable) {
+                    // The idempotent request is persisted for a safe retry, but
+                    // keep the controls usable until the server outcome is known.
+                    isProcessing = false;
+                    needsFile = true;
                     setStatus('Создание задания не подтверждено. Перезагрузите страницу для безопасного повтора');
                     errorOutput.textContent = `${error.message}. Файл и идентификатор запроса сохранены.`;
                 } else {
