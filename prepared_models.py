@@ -2,10 +2,27 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from threading import RLock
 import traceback
 
 log = logging.getLogger(__name__)
+
+
+def prepare_whisper(model_name: str) -> str:
+    from faster_whisper.utils import download_model
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    try:
+        path = download_model(model_name, local_files_only=True)
+    except LocalEntryNotFoundError:
+        path = download_model(model_name)
+    # CTranslate2 can block longer than the broker lease on cold storage.
+    with (Path(path) / 'model.bin').open('rb') as weights:
+        buffer = bytearray(4 * 1024 * 1024)
+        while weights.readinto(buffer):
+            pass
+    return path
 
 
 def cpu_prepared_managed_model(managed_type, *, prepare, promote, discard, **options):

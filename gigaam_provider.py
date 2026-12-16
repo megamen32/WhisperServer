@@ -1,4 +1,4 @@
-"""Loopback HTTP gateway backend for GigaAM-v3 (Mesh Core HTTP).
+"""Loopback HTTP gateway backend for GigaAM-v3 and on-demand large-v3.
 
 Serves only on 127.0.0.1 behind an authenticated reverse proxy; this provider
 performs no authentication itself and must never be exposed directly.
@@ -18,6 +18,7 @@ one call, exactly like one GigaAM chunk.
 from __future__ import annotations
 
 import io
+import json
 import logging
 import os
 import tempfile
@@ -28,9 +29,10 @@ from threading import Lock
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 
 from model_registry import MODEL_PRIORITY
-from prepared_models import cpu_prepared_managed_model
+from prepared_models import cpu_prepared_managed_model, prepare_whisper
 from runtime_support import LazyImport
 
 torch = LazyImport("torch")
@@ -43,6 +45,7 @@ except Exception:
 logger = logging.getLogger("gigaam_provider")
 
 MODEL_NAME = "gigaam-v3"
+WHISPER = 'large-v3'
 SAMPLE_RATE = 16000
 MAX_SECONDS = 20.0
 MAX_UPLOAD_BYTES = 1024 * 1024
@@ -78,9 +81,22 @@ def _create_entry():
     )
 
 
+def _create_whisper_entry():
+    from faster_whisper import WhisperModel
+
+    return cpu_prepared_managed_model(
+        ManagedModel, prepare=lambda: prepare_whisper(WHISPER),
+        promote=lambda path: WhisperModel(path, device='cuda', compute_type='float16'),
+        discard=lambda path: None, model_id='mesh-whisper-large-v3',
+        client_id=CLIENT_ID, vram_mb=5200, gpu_priority=MODEL_PRIORITY[WHISPER],
+        cpu_capable=False, ttl_seconds=120,
+    )
+
+
 class _ProviderState:
     def __init__(self):
         self.entry = None
+        self.whisper = None
         self.ready = False
 
 
@@ -136,6 +152,25 @@ def _decode_wav(wav_bytes: bytes) -> str:
     return text
 
 
+def _whisper_events(data, language, vad_filter):
+    with _request_lock:
+        if state.whisper is None:
+            state.whisper = _create_whisper_entry()
+        entry = state.whisper
+        entry.acquire()
+        with entry.inference() as model:
+            entry.touch(active=True)
+            segments, _ = model.transcribe(io.BytesIO(data), language=language,
+                                           vad_filter=vad_filter, condition_on_previous_text=False,
+                                           temperature=0.0)
+            events = [dict(type='transcript.text.delta', delta=seg.text, segment_id=str(i),
+                           start=seg.start, end=seg.end) for i, seg in enumerate(segments)]
+    events.append(dict(type='transcript.text.done', served_model=WHISPER,
+                       text=''.join(event['delta'] for event in events)))
+    logger.info('decoded %s: %d bytes, %d segments', WHISPER, len(data), len(events) - 1)
+    return events
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     state.entry = _create_entry()
@@ -147,6 +182,12 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         state.ready = False
+        if state.whisper is not None:
+            whisper, state.whisper = state.whisper, None
+            try:
+                whisper.release()
+            except Exception:
+                logger.exception('failed to release large-v3')
         entry, state.entry = state.entry, None
         if entry is not None:
             try:
@@ -168,9 +209,12 @@ async def transcriptions(
     model: str = Form(...),
     file: UploadFile = File(...),
     response_format: str = Form("json"),
+    language: str | None = Form(None),
+    stream: bool = Form(False),
+    vad_filter: bool = Form(True),
 ):
-    if model != MODEL_NAME:
-        raise HTTPException(status_code=400, detail=f"only model={MODEL_NAME} is served")
+    if model not in (MODEL_NAME, WHISPER) or stream != (model == WHISPER):
+        raise HTTPException(status_code=400, detail='expected gigaam-v3 or streaming large-v3')
     if response_format != "json":
         raise HTTPException(status_code=400, detail="only response_format=json is served")
     data = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -179,5 +223,9 @@ async def transcriptions(
     if not data:
         raise HTTPException(status_code=400, detail="empty file")
     _validate_wav(data)
+    if model == WHISPER:
+        events = await run_in_threadpool(_whisper_events, data, language, vad_filter)
+        return StreamingResponse((f'data: {json.dumps(event)}\n\n' for event in events),
+                                 media_type='text/event-stream')
     text = await run_in_threadpool(_decode_wav, data)
     return {"text": text}
