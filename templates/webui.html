@@ -3,6 +3,23 @@
 <head>
     <meta charset="utf-8">
     <title>Whisper — расшифровка</title>
+    <script data-site-id="7">
+    // Keep only the referring origin; the original referrer may contain private data.
+    (() => {
+      try {
+        const siteId = document.currentScript.dataset.siteId;
+        if (!/^\d+$/.test(siteId)) return;
+        const origin = document.referrer ? new URL(document.referrer).origin : "";
+        Object.defineProperty(document, "referrer", {configurable: true, get: () => origin === "null" ? "" : origin});
+        const script = document.createElement("script");
+        script.src = "https://rybbit.bezrabotnyi.com/api/script.js?siteId=" + siteId;
+        script.async = false;
+        document.head.appendChild(script);
+      } catch {
+        // Fail closed rather than send an unsanitized referrer.
+      }
+    })();
+    </script>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <style>
         :root {
