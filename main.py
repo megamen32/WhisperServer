@@ -734,6 +734,22 @@ def _load_model(model_name: str, device: str, compute_type: str):
     return WhisperModel(model_name, device=device, compute_type=compute_type)
 
 
+def _prepare_whisper(model_name: str) -> str:
+    from faster_whisper.utils import download_model
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    try:
+        path = download_model(model_name, local_files_only=True)
+    except LocalEntryNotFoundError:
+        path = download_model(model_name)
+    # CTranslate2 can block longer than the broker lease on cold storage.
+    with (Path(path) / 'model.bin').open('rb') as weights:
+        buffer = bytearray(4 * 1024 * 1024)
+        while weights.readinto(buffer):
+            pass
+    return path
+
+
 def _create_model_entry(model_name: str):
     """Create a broker-managed entry only when CUDA can actually be used."""
     if model_name == "gigaam-v3":
@@ -762,6 +778,15 @@ def _create_model_entry(model_name: str):
                 prepare=lambda: _load_model("gigaam-v3", device="cpu", compute_type="float32"),
                 promote=lambda prepared: prepared.to_device("cuda"),
                 discard=lambda prepared: prepared.unload(),
+                **options,
+            )
+        if model_name in WHISPER_MODEL_IDS:
+            from prepared_models import cpu_prepared_managed_model
+            return cpu_prepared_managed_model(
+                ManagedModel,
+                prepare=lambda: _prepare_whisper(model_name),
+                promote=lambda path: WhisperModel(path, device='cuda', compute_type='float16'),
+                discard=lambda path: None,
                 **options,
             )
         from observed_models import observed_managed_model

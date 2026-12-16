@@ -62,3 +62,35 @@ def test_openai_alias_uses_cpu_fallback_without_cuda(monkeypatch):
     monkeypatch.setattr(main, "CPU_FALLBACK_MODEL", "small")
 
     assert main._select_openai_whisper_model({}) == "small"
+
+
+def test_whisper_resolves_and_reads_weights_before_the_gpu_lease(monkeypatch, tmp_path):
+    events = []
+    class Managed:
+        def __init__(self, loader, **options):
+            self.loader = loader
+
+        def acquire(self):
+            events.append('lease')
+            return self.loader()
+
+        def release(self):
+            pass
+
+    def resolve(name, **kwargs):
+        events.append(name)
+        return str(tmp_path)
+
+    monkeypatch.setattr(main, 'ManagedModel', Managed)
+    monkeypatch.setattr(main.torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr('faster_whisper.utils.download_model', resolve)
+    monkeypatch.setattr(main, 'WhisperModel', lambda path, **kwargs: events.append(path))
+    entry = main._create_model_entry('large-v3')
+    import pytest
+    with pytest.raises(FileNotFoundError):
+        entry.acquire()
+    assert 'lease' not in events
+    events.clear()
+    (tmp_path / 'model.bin').write_bytes(b'weights')
+    entry.acquire()
+    assert events == ['large-v3', 'lease', str(tmp_path)]
