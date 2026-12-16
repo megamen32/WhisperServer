@@ -735,6 +735,37 @@ def _load_model(model_name: str, device: str, compute_type: str):
     return WhisperModel(model_name, device=device, compute_type=compute_type)
 
 
+def _mesh_whisper_remote(model_name: str, request: dict) -> bool:
+    """True when this web job decodes large-v3 through the compute mesh.
+
+    Only durable web jobs route remotely: the provider surface (/v1 endpoint
+    requests carry no web job key) always decodes locally, so a provider host
+    configured with WHISPER_COMPUTE_URL cannot recurse. Word timestamps and
+    diarization are unsupported by the provider SSE; those requests keep the
+    exact local behavior instead of silently degrading.
+    """
+    if request.get("web_job_key") is None or request.get("words") or request.get("diarize"):
+        return False
+    from mesh_whisper import is_mesh_whisper
+    return is_mesh_whisper(model_name)
+
+
+def _borrow_mesh_model(model_name: str, request: dict):
+    """Per-request mesh entry, or None when this request decodes locally.
+
+    The mesh entry holds no weights, so it is dispatched per request and never
+    occupies a model_cache slot: local and remote large-v3 entries cannot be
+    confused no matter which request order a worker sees.
+    """
+    if not _mesh_whisper_remote(model_name, request):
+        return None
+    from mesh_whisper import create_remote_whisper_entry
+    remote = create_remote_whisper_entry()
+    if remote is not None:
+        logger.info("Serving %s through the compute mesh", model_name)
+    return remote
+
+
 def _create_model_entry(model_name: str):
     """Create a broker-managed entry only when CUDA can actually be used."""
     if model_name == "gigaam-v3":
@@ -1276,6 +1307,12 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
             nonlocal load_ms, cold_load
             check_cancel()
             began = time.perf_counter()
+            mesh_entry = _borrow_mesh_model(model_name, request)
+            if mesh_entry is not None:
+                # Remote decode owns no VRAM and no model_cache slot.
+                check_cancel()
+                load_ms += (time.perf_counter() - began) * 1000
+                return mesh_entry, mesh_entry
             created = model_name not in model_cache
             if created:
                 cold_load = True

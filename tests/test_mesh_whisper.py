@@ -1,0 +1,303 @@
+"""Remote Whisper large-v3 consumer: prepared chunks over the mesh provider SSE."""
+
+import os
+import sys
+import types
+import wave
+from dataclasses import dataclass
+
+import pytest
+
+import main
+import mesh_whisper
+from mesh_whisper import create_remote_whisper_entry
+from transcription_types import ParakeetInfo, ParakeetSegment
+
+SAMPLE_RATE = 16000
+
+
+@dataclass(frozen=True)
+class StubHTTPOptions:
+    base_url: str
+    api_key: str
+    timeout_seconds: float
+    max_input_bytes: int
+    max_response_bytes: int
+
+
+@dataclass(frozen=True)
+class StubAudio:
+    filename: str
+    data: bytes
+    model: str
+
+
+@dataclass(frozen=True)
+class StubStreamAudio:
+    audio: StubAudio
+    language: str | None
+    vad_filter: bool
+    cache: bool
+
+
+class StubHTTPClient:
+    """Mirrors compute_client.HTTPClient where mesh_whisper touches its contract."""
+
+    created: list = []
+    script: list = []
+    sent_streams: list = []
+
+    def __init__(self, options):
+        self.options = options
+        StubHTTPClient.created.append(self)
+
+    async def transcribe_stream(self, stream_audio):
+        assert isinstance(stream_audio, StubStreamAudio)
+        assert isinstance(stream_audio.audio, StubAudio)
+        if len(stream_audio.audio.data) > self.options.max_input_bytes:
+            raise ValueError("invalid or oversized audio")
+        self.sent_streams.append(stream_audio)
+        events = StubHTTPClient.script.pop(0)
+        if isinstance(events, Exception):
+            raise events
+        for event in events:
+            yield dict(event)
+
+
+@pytest.fixture(autouse=True)
+def reset_stub_client():
+    StubHTTPClient.created.clear()
+    StubHTTPClient.script.clear()
+    StubHTTPClient.sent_streams.clear()
+    yield
+    StubHTTPClient.created.clear()
+    StubHTTPClient.script.clear()
+    StubHTTPClient.sent_streams.clear()
+
+
+@pytest.fixture
+def stub_compute_client(monkeypatch):
+    module = types.ModuleType("compute_client")
+    module.HTTPOptions = StubHTTPOptions
+    module.Audio = StubAudio
+    module.StreamAudio = StubStreamAudio
+    module.HTTPClient = StubHTTPClient
+    monkeypatch.setitem(sys.modules, "compute_client", module)
+    return module
+
+
+@pytest.fixture
+def mesh_env(monkeypatch):
+    monkeypatch.setenv("WHISPER_COMPUTE_URL", "http://mesh.example")
+    monkeypatch.setenv("WHISPER_COMPUTE_TOKEN", "mesh-token")
+
+
+def no_env(monkeypatch):
+    monkeypatch.delenv("WHISPER_COMPUTE_URL", raising=False)
+    monkeypatch.delenv("WHISPER_COMPUTE_TOKEN", raising=False)
+
+
+def write_wav(path, seconds):
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(SAMPLE_RATE)
+        out.writeframes(b"\x00\x00" * int(seconds * SAMPLE_RATE))
+    return str(path)
+
+
+def done_event(text, **extra):
+    return {"type": "transcript.text.done", "text": text, "served_model": "large-v3", **extra}
+
+
+def test_absent_env_is_no_change(monkeypatch):
+    no_env(monkeypatch)
+    assert create_remote_whisper_entry() is None
+    assert mesh_whisper.is_mesh_whisper("large-v3") is False
+    assert mesh_whisper.is_mesh_whisper("gigaam-v3") is False
+
+
+def test_url_without_token_is_required_failure(monkeypatch):
+    monkeypatch.setenv("WHISPER_COMPUTE_URL", "http://mesh.example")
+    monkeypatch.delenv("WHISPER_COMPUTE_TOKEN", raising=False)
+    with pytest.raises(RuntimeError) as exc:
+        create_remote_whisper_entry()
+    assert "WHISPER_COMPUTE_TOKEN" in str(exc.value)
+
+
+def test_entry_binds_installed_client_with_mesh_limits(stub_compute_client, mesh_env):
+    entry = create_remote_whisper_entry()
+
+    assert isinstance(entry, mesh_whisper.RemoteWhisperModel)
+    assert len(StubHTTPClient.created) == 1
+    options = StubHTTPClient.created[0].options
+    assert isinstance(options, StubHTTPOptions)
+    assert options.base_url == "http://mesh.example"
+    assert options.api_key == "mesh-token"
+    assert options.timeout_seconds == mesh_whisper.MESH_TIMEOUT_SECONDS == 115.0
+    assert options.max_input_bytes == mesh_whisper.MESH_INPUT_LIMIT_BYTES == 1024 * 1024
+    assert options.max_response_bytes == mesh_whisper.MESH_RESPONSE_LIMIT_BYTES == 1024 * 1024
+    assert getattr(entry, "supports_audio_chunks", False) is False  # web preview stays off the mesh
+
+
+def test_split_timestamps_across_prepared_chunks(tmp_path, monkeypatch, stub_compute_client, mesh_env):
+    # 42s recording: three prepared 20s WAV chunks; every segment timestamp is
+    # the chunk offset plus the provider event end, so splits stay globally true.
+    path = write_wav(tmp_path / "long.wav", 42)
+    StubHTTPClient.script.append([
+        {"type": "transcript.text.delta", "delta": "первый ", "end": 7.5},
+        {"type": "transcript.text.delta", "delta": "кусок", "end": 19.0},
+        done_event("первый кусок"),
+    ])
+    StubHTTPClient.script.append([
+        {"type": "transcript.text.delta", "delta": "второй", "end": 12.0},
+        done_event("второй"),
+    ])
+    StubHTTPClient.script.append([
+        {"type": "transcript.text.delta", "delta": "хвост", "end": 2.0},
+        done_event("хвост"),
+    ])
+    entry = create_remote_whisper_entry()
+
+    segments, info = entry.transcribe(path, language="ru", vad_filter=False)
+    segments = list(segments)
+
+    sent = StubHTTPClient.created[0].sent_streams
+    assert len(sent) == 3
+    for stream in sent:
+        assert stream.audio.model == "large-v3"
+        assert stream.audio.filename == os.path.basename(stream.audio.filename)
+        assert stream.audio.data[:4] == b"RIFF"  # a complete WAV, one per chunk
+        assert len(stream.audio.data) <= StubHTTPClient.created[0].options.max_input_bytes
+        assert stream.language == "ru"
+        assert stream.cache is False
+    assert [(s.start, s.end, s.text) for s in segments] == [
+        (0.0, 19.0, "первый кусок"),
+        (20.0, 32.0, "второй"),
+        (40.0, 42.0, "хвост"),
+    ]
+    assert info.language == "ru"
+
+
+def test_provider_unknown_failure_has_no_local_fallback(tmp_path, stub_compute_client, mesh_env):
+    path = write_wav(tmp_path / "fail.wav", 2)
+    StubHTTPClient.script.append(RuntimeError("outcome unknown"))
+    entry = create_remote_whisper_entry()
+    segments, _ = entry.transcribe(path, vad_filter=False)
+    with pytest.raises(RuntimeError):
+        list(segments)
+    assert len(StubHTTPClient.created) == 1  # no second client, no local decode
+
+
+def test_wrong_served_model_is_rejected(tmp_path, stub_compute_client, mesh_env):
+    path = write_wav(tmp_path / "wrong.wav", 2)
+    StubHTTPClient.script.append([done_event("текст", served_model="tiny")])
+    entry = create_remote_whisper_entry()
+    segments, _ = entry.transcribe(path, vad_filter=False)
+    with pytest.raises(RuntimeError):
+        list(segments)
+
+
+def test_unsupported_word_timestamps_are_a_tripwire(tmp_path, stub_compute_client, mesh_env):
+    path = write_wav(tmp_path / "words.wav", 2)
+    entry = create_remote_whisper_entry()
+    with pytest.raises(RuntimeError) as exc:
+        entry.transcribe(path, vad_filter=False, word_timestamps=True)
+    assert "word" in str(exc.value).lower()
+    assert StubHTTPClient.sent_streams == []  # nothing was sent to the provider
+
+
+def test_mesh_routing_needs_web_job_and_supported_options(monkeypatch):
+    no_env(monkeypatch)
+    web_request = {"web_job_key": "job-1"}
+    assert main._mesh_whisper_remote("large-v3", web_request) is False  # env absent
+
+    monkeypatch.setenv("WHISPER_COMPUTE_URL", "http://mesh.example")
+    monkeypatch.setenv("WHISPER_COMPUTE_TOKEN", "mesh-token")
+    assert main._mesh_whisper_remote("large-v3", web_request) is True
+    # Word timestamps and diarization are unsupported by the provider SSE: the
+    # exact local path serves them instead of silently degrading.
+    assert main._mesh_whisper_remote("large-v3", {"web_job_key": "j", "words": True}) is False
+    assert main._mesh_whisper_remote("large-v3", {"web_job_key": "j", "diarize": True}) is False
+    # The provider surface (/v1 endpoint requests carry no web job key) never
+    # delegates: no recursion on the provider host.
+    assert main._mesh_whisper_remote("large-v3", {}) is False
+    assert main._mesh_whisper_remote("tiny", web_request) is False
+
+
+def test_no_local_lease_for_mesh_whisper(stub_compute_client, mesh_env, monkeypatch):
+    class ForbiddenTorch:
+        class cuda:
+            @staticmethod
+            def is_available():
+                raise AssertionError("torch must not be initialized for mesh decode")
+
+    monkeypatch.setattr(main, "torch", ForbiddenTorch)
+    # Mesh dispatch happens before the local borrow path could touch VRAM admission.
+    entry = main._borrow_mesh_model("large-v3", {"web_job_key": "job-1"})
+    assert isinstance(entry, mesh_whisper.RemoteWhisperModel)
+
+
+def test_local_vram_behavior_unchanged(monkeypatch):
+    # A local large-v3 request (words, diarize or provider surface) keeps the
+    # normal VRAM admission: torch is consulted exactly as before the mesh.
+    no_env(monkeypatch)
+    calls = []
+
+    class Torch:
+        class cuda:
+            @staticmethod
+            def is_available():
+                calls.append("cuda")
+                return False
+
+    monkeypatch.setattr(main, "torch", Torch)
+    monkeypatch.setattr(main, "ManagedModel", object)
+    assert main.ensure_vram_for_model("large-v3", {}) is None
+    assert calls == ["cuda"]
+
+
+def test_order_local_then_remote_never_reuses_local_entry(stub_compute_client, mesh_env):
+    # A worker that already holds a local large-v3 entry (word-timestamp or /v1
+    # job) must not hand it to a mesh request: the mesh entry is per request.
+    sentinel = object()
+    model_cache = {"large-v3": sentinel}
+
+    entry = main._borrow_mesh_model("large-v3", {"web_job_key": "job-1"})
+
+    assert isinstance(entry, mesh_whisper.RemoteWhisperModel)
+    assert model_cache == {"large-v3": sentinel}  # no mesh entry stored, local entry untouched
+    assert entry is not sentinel
+
+
+def test_order_remote_then_local_never_reuses_remote_entry(stub_compute_client, mesh_env):
+    # A worker that served a mesh job first must still dispatch later local
+    # jobs (words, diarize, provider surface) to the exact local path, and
+    # every mesh job gets a fresh per-request entry.
+    first = main._borrow_mesh_model("large-v3", {"web_job_key": "job-1"})
+    assert isinstance(first, mesh_whisper.RemoteWhisperModel)
+
+    assert main._borrow_mesh_model("large-v3", {"web_job_key": "j", "words": True}) is None
+    assert main._borrow_mesh_model("large-v3", {"web_job_key": "j", "diarize": True}) is None
+    assert main._borrow_mesh_model("large-v3", {}) is None  # provider surface stays local
+
+    second = main._borrow_mesh_model("large-v3", {"web_job_key": "job-2"})
+    assert isinstance(second, mesh_whisper.RemoteWhisperModel)
+    assert second is not first  # dispatched per request, never cached by model_name
+
+
+def test_standalone_entry_contract_unchanged(monkeypatch, stub_compute_client, mesh_env, tmp_path):
+    # The remote entry satisfies the segment/info contract the web _decode loop consumes.
+    path = write_wav(tmp_path / "contract.wav", 1)
+    StubHTTPClient.script.append([
+        {"type": "transcript.text.delta", "delta": "готово", "end": 0.9},
+        done_event("готово"),
+    ])
+    entry = create_remote_whisper_entry()
+    segments, info = entry.transcribe(path, language=None, vad_filter=False)
+    segment = next(iter(segments))
+    assert isinstance(segment, ParakeetSegment)
+    assert isinstance(info, ParakeetInfo)
+    assert segment.text == "готово"
+    assert info.language == "ru"
+    assert getattr(segment, "words", ()) == ()
