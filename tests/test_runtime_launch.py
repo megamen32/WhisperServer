@@ -72,3 +72,12 @@ def test_uncommitted_source_cannot_claim_a_sealed_revision(tmp_path):
     source.write_text('version = 2\n')
     with pytest.raises(RuntimeError, match='uncommitted'):
         runtime.source_revision(tmp_path)
+
+
+def test_archive_requires_expanded_revision_without_git(tmp_path):
+    marker = tmp_path / '.archive-revision'
+    marker.write_text('$Format:%H$\n')
+    with pytest.raises(RuntimeError, match='revision'):
+        runtime.source_revision(tmp_path)
+    marker.write_text('a' * 40 + '\n')
+    assert runtime.source_revision(tmp_path) == 'a' * 40

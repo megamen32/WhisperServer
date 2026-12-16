@@ -1,0 +1,221 @@
+"""Unit tests for the loopback gigaam_provider FastAPI app (no GPU runtime)."""
+import concurrent.futures
+import io
+import time
+import wave
+from contextlib import contextmanager
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+import gigaam_provider as provider
+
+
+def make_wav(seconds=0.5, *, channels=1, rate=16000, width=2):
+    frames = int(seconds * rate)
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(channels)
+        handle.setsampwidth(width)
+        handle.setframerate(rate)
+        handle.writeframes(b"\x00\x00" * frames * channels)
+    return buffer.getvalue()
+
+
+class FakeModel:
+    active = 0
+    max_active = 0
+
+    def __init__(self, device):
+        self.device = device
+        self._model = SimpleNamespace(transcribe=self._transcribe)
+
+    @classmethod
+    def from_pretrained(cls, device):
+        return cls(device)
+
+    def to_device(self, device):
+        self.device = device
+        return self
+
+    def unload(self):
+        self.device = "unloaded"
+
+    def _transcribe(self, path):
+        type(self).active += 1
+        type(self).max_active = max(type(self).max_active, type(self).active)
+        with open(path, "rb") as handle:
+            handle.read()
+        time.sleep(0.05)
+        type(self).active -= 1
+        return "  привіт світ  "
+
+
+class FakeBroker:
+    instances = []
+    events = []
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self.loader = kwargs["loader"]
+        self.model = None
+        self.current_device = "unloaded"
+        type(self).instances.append(self)
+
+    def acquire(self):
+        if self.model is not None and self.current_device == "cuda":
+            return self.model
+        type(self).events.append("acquire")
+        self.model = self.loader()
+        self.current_device = "cuda"
+        return self.model
+
+    @contextmanager
+    def inference(self):
+        assert self.model is not None, "inference() without an acquired model"
+        yield self.model
+
+    def touch(self, active=True):
+        type(self).events.append(("touch", active))
+
+    def release(self):
+        type(self).events.append("release")
+        self.model = None
+        self.current_device = "unloaded"
+
+
+@pytest.fixture
+def runtime(monkeypatch):
+    monkeypatch.setattr(provider, "ManagedModel", FakeBroker)
+    monkeypatch.setattr(provider, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True)))
+    monkeypatch.setattr(provider, "GigaAMModel", FakeModel)
+    FakeBroker.instances = []
+    FakeBroker.events = []
+    FakeModel.active = FakeModel.max_active = 0
+    return SimpleNamespace(broker=FakeBroker, model=FakeModel)
+
+
+def post(client, *, model="gigaam-v3", data=None, response_format=None):
+    files = {"file": ("audio.wav", data if data is not None else make_wav(), "audio/wav")}
+    payload = {"model": model}
+    if response_format is not None:
+        payload["response_format"] = response_format
+    return client.post("/v1/audio/transcriptions", data=payload, files=files)
+
+
+def test_health_reports_ready_after_startup(runtime):
+    with TestClient(provider.app) as client:
+        response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok", "model": "gigaam-v3", "ready": True}
+
+
+def test_transcription_returns_stripped_text_and_serializes(runtime):
+    with TestClient(provider.app) as client:
+        response = post(client)
+    assert response.status_code == 200
+    assert response.json() == {"text": "привіт світ"}
+    assert runtime.model.max_active == 1
+    assert runtime.broker.events.count(("touch", True)) == 1
+
+
+def test_decode_wav_is_serialized_under_concurrency(runtime):
+    with TestClient(provider.app):
+        data = make_wav(0.2)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            texts = list(pool.map(provider._decode_wav, [data, data, data]))
+    assert texts == ["привіт світ"] * 3
+    assert runtime.model.max_active == 1
+
+
+def test_exactly_20_seconds_is_accepted(runtime):
+    with TestClient(provider.app) as client:
+        response = post(client, data=make_wav(20.0))
+    assert response.status_code == 200
+    assert response.json() == {"text": "привіт світ"}
+
+
+def test_tiny_chunk_is_accepted(runtime):
+    with TestClient(provider.app) as client:
+        response = post(client, data=make_wav(0.02))
+    assert response.status_code == 200
+    assert response.json() == {"text": "привіт світ"}
+
+
+def test_upload_over_1_mib_is_rejected(runtime):
+    with TestClient(provider.app) as client:
+        response = post(client, data=b"x" * (provider.MAX_UPLOAD_BYTES + 1))
+    assert response.status_code == 413
+
+
+def test_over_20_seconds_is_rejected(runtime):
+    with TestClient(provider.app) as client:
+        response = post(client, data=make_wav(21.0))
+    assert response.status_code == 400
+
+
+def test_wrong_model_is_rejected(runtime):
+    with TestClient(provider.app) as client:
+        response = post(client, model="whisper-large-v3")
+    assert response.status_code == 400
+
+
+def test_wrong_response_format_is_rejected(runtime):
+    with TestClient(provider.app) as client:
+        response = post(client, response_format="verbose_json")
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"channels": 2},
+    {"rate": 8000},
+    {"width": 1},
+])
+def test_unprepared_wav_is_rejected(runtime, kwargs):
+    with TestClient(provider.app) as client:
+        response = post(client, data=make_wav(**kwargs))
+    assert response.status_code == 400
+
+
+def test_empty_and_truncated_and_garbage_are_rejected(runtime):
+    valid = make_wav(1.0)
+    with TestClient(provider.app) as client:
+        assert post(client, data=b"").status_code == 400
+        assert post(client, data=b"RIFF").status_code == 400
+        assert post(client, data=valid[:-100]).status_code == 400
+        assert post(client, data=b"not a wav at all").status_code == 400
+
+
+def test_broker_reservation_matches_main(runtime):
+    with TestClient(provider.app):
+        kwargs = runtime.broker.instances[0].kwargs
+    assert kwargs["model_id"] == "whisper-gigaam-v3"
+    assert kwargs["client_id"] == "gigaam-provider"
+    assert kwargs["vram_mb"] == 2000
+    assert kwargs["ttl_seconds"] == 900.0
+    assert kwargs["cpu_capable"] is True
+    assert kwargs["gpu_priority"] == 10
+
+
+def test_lease_is_released_on_shutdown(runtime):
+    with TestClient(provider.app):
+        assert runtime.broker.events == ["acquire"]
+    assert runtime.broker.events == ["acquire", "release"]
+    assert runtime.broker.instances[0].model is None
+    assert runtime.broker.instances[0].current_device == "unloaded"
+
+
+def test_startup_refuses_without_broker(monkeypatch):
+    monkeypatch.setattr(provider, "ManagedModel", None)
+    monkeypatch.setattr(provider, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True)))
+    with pytest.raises(RuntimeError, match="cudabroker_client is required"):
+        with TestClient(provider.app):
+            pass
+
+
+def test_startup_refuses_without_cuda(runtime, monkeypatch):
+    monkeypatch.setattr(provider, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
+    with pytest.raises(RuntimeError, match="CUDA is required"):
+        with TestClient(provider.app):
+            pass

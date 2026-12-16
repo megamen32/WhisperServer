@@ -171,6 +171,9 @@ class GigaAMChunkPlan:
 class GigaAMModel:
     """Expose GigaAM through both the streaming and resumable-worker contracts."""
     supports_audio_chunks = True
+    # Remote mesh decode consumes only prepared 20s WAV chunks; the standalone
+    # model may also decode whole files directly.
+    prepared_only = False
 
     def __init__(self, model: Any):
         self._model = model
@@ -220,7 +223,7 @@ class GigaAMModel:
         info = ParakeetInfo(language=language or "ru", language_probability=1.0 if language else 0.0)
 
         def decode_segments():
-            if not vad_filter and speaker_turns is None:
+            if not self.prepared_only and not vad_filter and speaker_turns is None:
                 try:
                     text = str(self._model.transcribe(audio_path) or "").strip()
                     if text:

@@ -1,0 +1,183 @@
+"""Loopback HTTP gateway backend for GigaAM-v3 (Mesh Core HTTP).
+
+Serves only on 127.0.0.1 behind an authenticated reverse proxy; this provider
+performs no authentication itself and must never be exposed directly.
+
+Run without the web .env:
+
+    python -m uvicorn gigaam_provider:app --host 127.0.0.1 --port 17654
+
+The GPU is mandatory: weights are only ever loaded through a cudabroker lease
+(the same reservation and TTL as the main whisper service, under a distinct
+client_id). One request decodes at a time; the model context is acquired at
+startup and released on shutdown, and each request re-asserts the lease so a
+broker-side eviction recovers transparently. No VAD, no rechunking, no
+retries: the prepared mono 16 kHz s16le WAV (<= 20 s, <= 1 MiB) is decoded in
+one call, exactly like one GigaAM chunk.
+"""
+from __future__ import annotations
+
+import io
+import logging
+import os
+import tempfile
+import time
+import wave
+from contextlib import asynccontextmanager
+from threading import Lock
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
+
+from model_registry import MODEL_PRIORITY
+from prepared_models import cpu_prepared_managed_model
+from runtime_support import LazyImport
+
+torch = LazyImport("torch")
+GigaAMModel = LazyImport("gigaam_backend", "GigaAMModel")
+try:
+    from cudabroker_client import ManagedModel
+except Exception:
+    ManagedModel = None  # type: ignore[assignment]
+
+logger = logging.getLogger("gigaam_provider")
+
+MODEL_NAME = "gigaam-v3"
+SAMPLE_RATE = 16000
+MAX_SECONDS = 20.0
+MAX_UPLOAD_BYTES = 1024 * 1024
+
+# Service env names (reported to the integrator):
+CLIENT_ID = os.getenv("GIGAAM_PROVIDER_CLIENT_ID", "gigaam-provider")
+BROKER_MODEL_ID = os.getenv("GIGAAM_PROVIDER_BROKER_MODEL_ID", "whisper-gigaam-v3")
+TTL_SECONDS = float(os.getenv("GIGAAM_PROVIDER_TTL_SECONDS", "900"))
+VRAM_MB = int(os.getenv("GIGAAM_PROVIDER_VRAM_MB", "2000"))
+
+
+def _create_entry():
+    """Same gigaam-v3 reservation as main, under a distinct broker client_id."""
+    if ManagedModel is None:
+        raise RuntimeError(
+            "cudabroker_client is required for GPU model gigaam-v3; "
+            "refusing an unmanaged GPU load"
+        )
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is required for the gigaam-v3 provider")
+    return cpu_prepared_managed_model(
+        ManagedModel,
+        prepare=lambda: GigaAMModel.from_pretrained("cpu"),
+        promote=lambda prepared: prepared.to_device("cuda"),
+        discard=lambda prepared: prepared.unload(),
+        model_id=BROKER_MODEL_ID,
+        vram_mb=VRAM_MB,
+        gpu_priority=MODEL_PRIORITY.get(MODEL_NAME, 0),
+        cpu_capable=True,
+        ttl_seconds=TTL_SECONDS,
+        cpu_fallback=lambda: GigaAMModel.from_pretrained("cpu"),
+        client_id=CLIENT_ID,
+    )
+
+
+class _ProviderState:
+    def __init__(self):
+        self.entry = None
+        self.ready = False
+
+
+state = _ProviderState()
+_request_lock = Lock()
+
+
+def _validate_wav(data: bytes) -> int:
+    """Accept only prepared mono s16le 16 kHz PCM WAV; return the frame count."""
+    try:
+        handle = wave.open(io.BytesIO(data), "rb")
+    except (wave.Error, EOFError) as exc:
+        raise HTTPException(status_code=400, detail=f"file must be a PCM WAV: {exc}") from exc
+    with handle:
+        channels, width, rate, frames = (
+            handle.getnchannels(),
+            handle.getsampwidth(),
+            handle.getframerate(),
+            handle.getnframes(),
+        )
+        if channels != 1:
+            raise HTTPException(status_code=400, detail="file must be mono")
+        if width != 2:
+            raise HTTPException(status_code=400, detail="file must be signed 16-bit PCM")
+        if rate != SAMPLE_RATE:
+            raise HTTPException(status_code=400, detail=f"file must be {SAMPLE_RATE} Hz")
+        if frames <= 0:
+            raise HTTPException(status_code=400, detail="file contains no audio")
+        if frames > MAX_SECONDS * SAMPLE_RATE:
+            raise HTTPException(status_code=400, detail=f"audio exceeds {MAX_SECONDS:g} s")
+        pcm = handle.readframes(frames)
+    if len(pcm) != frames * 2:
+        raise HTTPException(status_code=400, detail="truncated WAV data")
+    return frames
+
+
+def _decode_wav(wav_bytes: bytes) -> str:
+    """One prepared WAV in, one decode out; requests are serialized."""
+    started = time.perf_counter()
+    with _request_lock:
+        entry = state.entry
+        # Idempotent while the startup lease is held; re-promotes after a
+        # broker-side eviction of an idle lease.
+        entry.acquire()
+        with entry.inference() as model:
+            entry.touch(active=True)
+            with tempfile.TemporaryDirectory(prefix="gigaam-provider-") as directory:
+                path = os.path.join(directory, "request.wav")
+                with open(path, "wb") as handle:
+                    handle.write(wav_bytes)
+                text = str(model._model.transcribe(path) or "").strip()
+    logger.info("decoded %d bytes in %.0f ms", len(wav_bytes), (time.perf_counter() - started) * 1000)
+    return text
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    state.entry = _create_entry()
+    state.ready = False
+    try:
+        state.entry.acquire()
+        state.ready = True
+        logger.info("gigaam-v3 provider ready (client_id=%s, model_id=%s)", CLIENT_ID, BROKER_MODEL_ID)
+        yield
+    finally:
+        state.ready = False
+        entry, state.entry = state.entry, None
+        if entry is not None:
+            try:
+                entry.release()
+            except Exception:
+                logger.exception("failed to release the broker lease on shutdown")
+
+
+app = FastAPI(title="GigaAM-v3 provider", lifespan=lifespan)
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "model": MODEL_NAME, "ready": state.ready}
+
+
+@app.post("/v1/audio/transcriptions")
+async def transcriptions(
+    model: str = Form(...),
+    file: UploadFile = File(...),
+    response_format: str = Form("json"),
+):
+    if model != MODEL_NAME:
+        raise HTTPException(status_code=400, detail=f"only model={MODEL_NAME} is served")
+    if response_format != "json":
+        raise HTTPException(status_code=400, detail="only response_format=json is served")
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="file exceeds 1 MiB")
+    if not data:
+        raise HTTPException(status_code=400, detail="empty file")
+    _validate_wav(data)
+    text = await run_in_threadpool(_decode_wav, data)
+    return {"text": text}

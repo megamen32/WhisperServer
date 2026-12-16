@@ -236,6 +236,9 @@ def ensure_vram_for_model(model_name: str, model_cache: dict) -> None:
     tenants sharing the card, so a lease may be granted while the memory is
     already gone. Evict our own cached models first: that is the part we own.
     """
+    from mesh_gigaam import is_mesh_decode
+    if is_mesh_decode(model_name):
+        return  # remote decode owns no VRAM; must not initialize torch on the mesh path
     if ManagedModel is None or not torch.cuda.is_available():
         return
     required = _broker_vram_mb(model_name) + VRAM_HEADROOM_MB
@@ -733,6 +736,12 @@ def _load_model(model_name: str, device: str, compute_type: str):
 
 def _create_model_entry(model_name: str):
     """Create a broker-managed entry only when CUDA can actually be used."""
+    if model_name == "gigaam-v3":
+        from mesh_gigaam import create_remote_model_entry
+        remote = create_remote_model_entry()
+        if remote is not None:
+            logger.info("Serving %s through the compute mesh", model_name)
+            return remote
     cuda_available = torch.cuda.is_available()
     if ManagedModel is not None and cuda_available:
         options = dict(
@@ -1533,7 +1542,7 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                 return decoded_segments, decoded_words, info
 
             chunked = (model_name == 'gigaam-v3' and getattr(model, 'supports_audio_chunks', False)
-                       and (vad_filter or diarize))
+                       and (vad_filter or diarize or getattr(model, 'prepared_only', False)))
             if chunked:
                 from gigaam_backend import GigaAMChunkPlan, GIGAAM_ADAPTER_VERSION
                 model_revision = model.checkpoint_revision

@@ -14,6 +14,7 @@ import importlib.metadata as metadata
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import sysconfig
@@ -61,6 +62,11 @@ def library_dirs(native, prefix=None):
 
 
 def source_revision(root):
+    if not (root / '.git').exists():
+        revision = (root / '.archive-revision').read_text().strip()
+        if not re.fullmatch('[a-f0-9]{40}', revision):
+            raise RuntimeError('Missing git archive revision')
+        return revision
     changed = subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=root)
     if changed.returncode:
         raise RuntimeError("Source contains uncommitted changes; commit the candidate before sealing or launching")
@@ -130,7 +136,7 @@ def checked_environment(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("inspect", "seal", "check", "run"))
+    parser.add_argument("command", choices=("inspect", "seal", "check", "run", "provider"))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=7653)
@@ -143,10 +149,11 @@ def main():
             value = seal(args.root)
         else:
             env, value = checked_environment(args.root)
-            if args.command == "run":
+            if args.command in ("run", "provider"):
                 os.chdir(args.root)
-                os.execve(sys.executable, [sys.executable, "-m", "uvicorn", "main:app",
-                                          "--host", args.host, "--port", str(args.port)], env)
+                app, host, port = ("gigaam_provider:app", "127.0.0.1", 17654) if args.command == "provider" else ("main:app", args.host, args.port)
+                os.execve(sys.executable, [sys.executable, "-m", "uvicorn", app,
+                                          "--host", host, "--port", str(port)], env)
         print(json.dumps({key: value[key] for key in ("source_revision", "lock_sha256", "runtime_id", "library_dirs") if key in value}, indent=2))
     except (RuntimeError, OSError, ValueError) as exc:
         print(f"Whisper runtime: {exc}", file=sys.stderr)
