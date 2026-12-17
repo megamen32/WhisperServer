@@ -557,7 +557,9 @@ async def _capture_transcript_stream(source, transcript_id):
                     buffer = b""
                     break
     finally:
-        pass
+        close = getattr(source, 'aclose', None)
+        if close is not None:
+            await close()
 
 
 def _new_webui_token():
@@ -736,12 +738,11 @@ def _load_model(model_name: str, device: str, compute_type: str):
 
 
 def _mesh_whisper_remote(model_name: str, request: dict) -> bool:
-    """Route non-streaming large-v3 without words or diarization to the mesh.
+    """Route large-v3 without words or diarization to the mesh.
 
-    Streaming stays local until provider events can be passed incrementally.
     The provider runs a separate app and cannot recurse into this worker.
     """
-    if request.get("words") or request.get("diarize") or request.get("stream"):
+    if request.get("words") or request.get("diarize"):
         return False
     from mesh_whisper import is_mesh_whisper
     return is_mesh_whisper(model_name)
@@ -761,6 +762,31 @@ def _borrow_mesh_model(model_name: str, request: dict):
     if remote is not None:
         logger.info("Serving %s through the compute mesh", model_name)
     return remote
+
+def _stream_cancel_register(request_id):
+    flags = getattr(app.state, 'job_cancel_flags', None)
+    if flags is not None:
+        flags[('stream', request_id)] = False
+
+def _stream_cancel(request_id):
+    flags = getattr(app.state, 'job_cancel_flags', None)
+    key = ('stream', request_id)
+    if flags is not None and key in flags:
+        if flags[key] == 'done':
+            flags.pop(key, None)
+        else:
+            flags[key] = True
+
+def _mesh_request_deadline(request):
+    value = request.headers.get('x-mesh-deadline-unix-ms') if request is not None else None
+    if value is None:
+        return None
+    return int(value) / 1000
+
+def _mesh_stream_requested(model, words, diarize):
+    if model == OPENAI_WHISPER_INTERNAL_MODEL:
+        model = OPENAI_DEFAULT_MODEL
+    return _mesh_whisper_remote(model, {'words': words, 'diarize': diarize})
 
 
 def _create_model_entry(model_name: str):
@@ -1287,7 +1313,9 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
         job_key = request.get('web_job_key')
 
         def check_cancel():
-            if job_key is not None and cancel_flags is not None and cancel_flags.get(job_key, False):
+            if ((job_key is not None and cancel_flags is not None and cancel_flags.get(job_key, False))
+                    or (cancel_flags is not None and cancel_flags.get(('stream', request_id), False))
+                    or (request.get('mesh_deadline') is not None and time.time() >= request['mesh_deadline'])):
                 raise WebJobCancelled('Web job cancelled')
 
         def publish_progress(phase, **extra):
@@ -1502,7 +1530,8 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                     sorted(model_cache.keys(), key=MODEL_PRIORITY.get),
                 )
             else:
-                compatible_model = _select_compatible_loaded_model(model_name, model_cache)
+                compatible_model = (None if _mesh_whisper_remote(model_name, request)
+                                    else _select_compatible_loaded_model(model_name, model_cache))
                 if compatible_model is not None:
                     model_name = compatible_model
                     model_substituted = True
@@ -1546,6 +1575,8 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                     no_speech_threshold=WHISPER_NO_SPEECH_THRESHOLD,
                     log_prob_threshold=WHISPER_LOG_PROB_THRESHOLD,
                     compression_ratio_threshold=WHISPER_COMPRESSION_RATIO_THRESHOLD,
+                    **({'mesh_stream': True, 'cancel_check': check_cancel}
+                       if stream and _mesh_whisper_remote(model_name, request) else {}),
                 )
                 decoded_segments = []
                 decoded_words = []
@@ -1953,6 +1984,14 @@ async def response_listener(stop_event, response_queue, retire_event=None, *, ge
                         _drain_deferred_web_jobs()
                     continue
                 request_id = result["request_id"]
+                if 'result' in result or 'error' in result:
+                    flags = getattr(app.state, 'job_cancel_flags', None)
+                    key = ('stream', request_id)
+                    if flags is not None and key in flags:
+                        if request_id in pending_streams:
+                            flags[key] = 'done'
+                        else:
+                            flags.pop(key, None)
                 logger.debug("Worker response request=%s kind=%s", request_id,
                              "terminal" if ("result" in result or "error" in result) else "progress")
                 progress_callback = pending_progress.get(request_id)
@@ -2361,6 +2400,7 @@ async def _transcribe_impl(
     *, wait_for_terminal: bool = False,
     web_job_key=None,
     progress_callback=None,
+    mesh_deadline=None,
 ):
     diarize = diarize is True
     client_comment = normalize_comment(comment)
@@ -2424,7 +2464,12 @@ async def _transcribe_impl(
     if stream:
         queue = asyncio.Queue()
         pending_streams[request_id] = queue
+        if _mesh_stream_requested(actual_model, words, diarize):
+            _stream_cancel_register(request_id)
+        else:
+            mesh_deadline = None
     else:
+        mesh_deadline = None
         future = loop.create_future()
         pending_results[request_id] = future
 
@@ -2459,10 +2504,14 @@ async def _transcribe_impl(
             "client_comment": client_comment,
             "queued_at": time.perf_counter(),
             "web_job_key": web_job_key,
+            "mesh_deadline": mesh_deadline,
         })
     except BaseException:
         pending_progress.pop(request_id, None)
         pending_streams.pop(request_id, None)
+        flags = getattr(app.state, 'job_cancel_flags', None)
+        if flags is not None:
+            flags.pop(('stream', request_id), None)
         if not stream:
             pending_results.pop(request_id, None)
             future.cancel()
@@ -2472,6 +2521,8 @@ async def _transcribe_impl(
     if stream:
         async def generator():
             deadline = time.monotonic() + (int(os.getenv("WHISPER_DIARIZATION_TIMEOUT_SECONDS", "86400")) if diarize else 600)
+            if mesh_deadline is not None:
+                deadline = min(deadline, time.monotonic() + max(0, mesh_deadline - time.time()))
             try:
                 while True:
                     if time.monotonic() >= deadline:
@@ -2486,6 +2537,7 @@ async def _transcribe_impl(
                         break
                     yield json.dumps(item) + "\n"
             finally:
+                _stream_cancel(request_id)
                 pending_streams.pop(request_id, None)
                 pending_progress.pop(request_id, None)
         headers = {
@@ -3306,7 +3358,12 @@ async def web_transcribe(
     next_token = _consume_webui_token(request)
     session_id = _job_owner(request)
     transcript_id = _new_webui_transcript(session_id)
-    response = await _transcribe_impl(file, model, language, beam_size, temperature, stream, words, vad_filter, diarize)
+    try:
+        mesh_deadline = (_mesh_request_deadline(request) if stream and
+                         _mesh_stream_requested(OPENAI_MODEL_MAP.get(model, model), words, diarize) else None)
+    except (ValueError, OverflowError):
+        return JSONResponse({'error': 'Invalid mesh deadline'}, status_code=400)
+    response = await _transcribe_impl(file, model, language, beam_size, temperature, stream, words, vad_filter, diarize, mesh_deadline=mesh_deadline)
     if not hasattr(response, "headers"):
         response = JSONResponse(response)
     response.headers["X-Whisper-Next-CSRF"] = next_token
@@ -3548,6 +3605,12 @@ async def openai_transcribe(
 ):
     """OpenAI-compatible transcription endpoint"""
     _require_openai_api_key(request)
+    try:
+        mesh_deadline = (_mesh_request_deadline(request) if stream and
+                         _mesh_stream_requested(OPENAI_MODEL_MAP.get(model, model), False,
+                                                diarize is True or response_format == 'diarized_json') else None)
+    except (ValueError, OverflowError):
+        return JSONResponse({'error': 'Invalid mesh deadline'}, status_code=400)
     if isinstance(chunking_strategy, str) and chunking_strategy != "auto":
         return JSONResponse({"error": "Supported chunking_strategy: auto"}, status_code=400)
     diarize = diarize is True or response_format == "diarized_json"
@@ -3617,32 +3680,50 @@ async def openai_transcribe(
     if stream:
         queue = asyncio.Queue()
         pending_streams[request_id] = queue
+        if _mesh_stream_requested(actual_model, False, diarize):
+            _stream_cancel_register(request_id)
+        else:
+            mesh_deadline = None
     else:
+        mesh_deadline = None
         future = loop.create_future()
         pending_results[request_id] = future
 
-    app.state.request_queue.put({
-        "request_id": request_id,
-        "audio_bytes": audio_bytes,
-        "model": actual_model,
-        "requested_model": model,
-        "language": language,
-        "cache_key": cache_key,
-        "beam_size": 5,
-        "temperature": temperature,
-        "stream": stream,
-        "words": False,
-        "vad_filter": vad_filter,
-        "diarize": diarize,
-        "client_comment": client_comment,
-        "queued_at": time.perf_counter(),
-    })
+    try:
+        app.state.request_queue.put({
+            "request_id": request_id,
+            "audio_bytes": audio_bytes,
+            "model": actual_model,
+            "requested_model": model,
+            "language": language,
+            "cache_key": cache_key,
+            "beam_size": 5,
+            "temperature": temperature,
+            "stream": stream,
+            "words": False,
+            "vad_filter": vad_filter,
+            "diarize": diarize,
+            "client_comment": client_comment,
+            "queued_at": time.perf_counter(),
+            "mesh_deadline": mesh_deadline,
+        })
+    except BaseException:
+        pending_streams.pop(request_id, None)
+        flags = getattr(app.state, 'job_cancel_flags', None)
+        if flags is not None:
+            flags.pop(('stream', request_id), None)
+        if not stream:
+            pending_results.pop(request_id, None)
+            future.cancel()
+        raise
 
     if stream:
         async def openai_stream_generator():
             final_text = ""
             segment_index = 0
             deadline = time.monotonic() + (int(os.getenv("WHISPER_DIARIZATION_TIMEOUT_SECONDS", "86400")) if diarize else 600)
+            if mesh_deadline is not None:
+                deadline = min(deadline, time.monotonic() + max(0, mesh_deadline - time.time()))
             try:
                 while True:
                     if time.monotonic() >= deadline:
@@ -3672,6 +3753,7 @@ async def openai_transcribe(
                             _openai_done_event(result.get("text", final_text), transcription_response_payload(result, response_format, client_comment))
                         )
             finally:
+                _stream_cancel(request_id)
                 pending_streams.pop(request_id, None)
 
         return StreamingResponse(

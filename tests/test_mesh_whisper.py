@@ -4,6 +4,10 @@ import os
 import sys
 import types
 import wave
+import asyncio
+import threading
+import json
+import time
 from dataclasses import dataclass
 
 import pytest
@@ -117,6 +121,282 @@ def test_absent_env_is_no_change(monkeypatch):
     assert mesh_whisper.is_mesh_whisper("large-v3") is False
     assert mesh_whisper.is_mesh_whisper("gigaam-v3") is False
 
+@pytest.mark.parametrize('job_key', [None, 'job-1'])
+@pytest.mark.parametrize('words,diarize,expected', [
+    (False, False, True), (True, False, False), (False, True, False),
+])
+def test_stream_routing_respects_local_features(monkeypatch, job_key, words, diarize, expected):
+    monkeypatch.setenv('WHISPER_COMPUTE_URL', 'http://mesh.example')
+    request = {'stream': True, 'words': words, 'diarize': diarize, 'web_job_key': job_key}
+    assert main._mesh_whisper_remote('large-v3', request) is expected
+    monkeypatch.delenv('WHISPER_COMPUTE_URL')
+    assert not main._mesh_whisper_remote('large-v3', request)
+
+def test_incremental_provider_bridge_closes_on_consumer_disconnect():
+    released = threading.Event()
+    cancelled = threading.Event()
+    async def provider():
+        try:
+            yield {'type': 'transcript.text.delta', 'delta': 'first'}
+            while not released.is_set():
+                await asyncio.sleep(.01)
+            yield {'type': 'transcript.text.done', 'text': 'first'}
+        finally:
+            cancelled.set()
+    events = mesh_whisper._stream_events(provider(), lambda: None)
+    assert next(events)['delta'] == 'first'
+    assert not released.is_set()
+    events.close()
+    assert cancelled.wait(2)
+
+def test_incremental_provider_bridge_checks_cancellation_while_waiting():
+    cancelled = threading.Event()
+    stop = threading.Event()
+    async def provider():
+        try:
+            yield {'type': 'transcript.text.delta', 'delta': 'first'}
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+    def check():
+        if stop.is_set():
+            raise RuntimeError('cancelled')
+    events = mesh_whisper._stream_events(provider(), check)
+    assert next(events)['delta'] == 'first'
+    stop.set()
+    with pytest.raises(RuntimeError, match='cancelled'):
+        next(events)
+    assert cancelled.wait(2)
+
+def test_streaming_chunks_deliver_before_provider_done_and_forward_options(tmp_path, stub_compute_client):
+    gate = threading.Event()
+    closed = threading.Event()
+    requests = []
+    class Client:
+        async def transcribe_stream(self, request):
+            requests.append(request)
+            if len(requests) == 1:
+                yield {'type': 'transcript.text.delta', 'delta': 'one', 'end': 1}
+                yield done_event('one', language='en', language_probability=.9)
+            else:
+                try:
+                    yield {'type': 'transcript.text.delta', 'delta': 'two', 'end': 1}
+                    while not gate.is_set():
+                        await asyncio.sleep(.01)
+                    yield {'type': 'transcript.text.delta', 'delta': 'three', 'end': 2}
+                    yield done_event('twothree', language='en', language_probability=.9)
+                finally:
+                    closed.set()
+    model = mesh_whisper.RemoteWhisperModel(Client())
+    segments, info = model.transcribe(write_wav(tmp_path / 'stream.wav', 41), mesh_stream=True,
+                                      cancel_check=lambda: None, beam_size=3, temperature=.4)
+    assert next(segments).text == 'one'
+    assert next(segments).text == 'two'
+    assert (info.language, info.language_probability) == ('en', .9)
+    assert not gate.is_set()
+    assert requests[1].options == {'beam_size': 3, 'temperature': .4}
+    segments.close()
+    assert closed.wait(2)
+    assert len(requests) == 2
+
+def test_first_chunk_delivers_before_provider_done(tmp_path, stub_compute_client):
+    gate = threading.Event()
+    closed = threading.Event()
+    class Client:
+        async def transcribe_stream(self, request):
+            try:
+                yield {'type': 'transcript.text.delta', 'delta': 'first', 'end': .5}
+                while not gate.is_set():
+                    await asyncio.sleep(.01)
+                yield done_event('first', language='en', language_probability=.95)
+            finally:
+                closed.set()
+    model = mesh_whisper.RemoteWhisperModel(Client())
+    segments, info = model.transcribe(write_wav(tmp_path / 'first.wav', 1), mesh_stream=True)
+    assert next(segments).text == 'first'
+    assert not gate.is_set()
+    gate.set()
+    assert list(segments) == []
+    assert (info.language, info.language_probability) == ('en', .95)
+    assert closed.is_set()
+
+@pytest.mark.parametrize('reason', ['disconnect', 'deadline'])
+def test_stream_cancellation_stops_provider_before_next_chunk(tmp_path, stub_compute_client, reason):
+    calls = []
+    cancelled = threading.Event()
+    disconnected = threading.Event()
+    expires = [time.time() + 60]
+    class Client:
+        async def transcribe_stream(self, request):
+            calls.append(request)
+            try:
+                yield {'type': 'transcript.text.delta', 'delta': 'first', 'end': .5}
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+    def check():
+        if disconnected.is_set() or time.time() >= expires[0]:
+            raise RuntimeError('cancelled')
+    segments, _ = mesh_whisper.RemoteWhisperModel(Client()).transcribe(
+        write_wav(tmp_path / 'cancel.wav', 21), mesh_stream=True, cancel_check=check)
+    assert next(segments).text == 'first'
+    if reason == 'disconnect':
+        disconnected.set()
+    else:
+        expires[0] = time.time() - 1
+    with pytest.raises(RuntimeError, match='cancelled'):
+        next(segments)
+    assert cancelled.wait(2)
+    assert len(calls) == 1
+
+@pytest.mark.parametrize('reason', ['disconnect', 'deadline'])
+def test_cancelled_queued_stream_never_starts_inference(monkeypatch, mesh_env, reason):
+    from queue import Queue
+    from types import SimpleNamespace
+    requests, responses = Queue(), Queue()
+    request = {'request_id': 'cancelled', 'model': 'large-v3', 'audio_bytes': b'audio',
+               'stream': True, 'vad_filter': False}
+    flags = {('stream', 'cancelled'): reason == 'disconnect'}
+    if reason == 'deadline':
+        request['mesh_deadline'] = time.time() - 1
+    requests.put(request)
+    monkeypatch.setattr(main, '_borrow_mesh_model', lambda *args: pytest.fail('inference started'))
+    monkeypatch.setattr(main, 'append_metric', lambda _: None)
+    monkeypatch.setattr(main, 'peak_vram_mb', lambda: 0)
+    monkeypatch.setattr(main, 'torch', SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
+    stop = SimpleNamespace(is_set=lambda: any(i.get('final') for i in responses.queue))
+    main.model_worker(requests, responses, stop, {}, flags)
+    assert any(i.get('error_code') == 'web_job_cancelled' for i in responses.queue)
+
+@pytest.mark.parametrize('outcome', ['disconnect', 'deadline', 'complete'])
+def test_stream_real_worker_dispatch_cancels_or_completes(tmp_path, monkeypatch, stub_compute_client, mesh_env, outcome):
+    from queue import Queue
+    from types import SimpleNamespace
+    async def run():
+        audio = open(write_wav(tmp_path / 'integration.wav', 21), 'rb').read()
+        class Upload:
+            filename = 'integration.wav'
+            async def read(self):
+                return audio
+        gate = threading.Event()
+        closed = threading.Event()
+        calls = []
+        class Client:
+            async def transcribe_stream(self, request):
+                calls.append(request)
+                try:
+                    yield {'type': 'transcript.text.delta', 'delta': 'first', 'end': .5}
+                    while not gate.is_set():
+                        await asyncio.sleep(.01)
+                    yield done_event('first', language='en', language_probability=.95)
+                finally:
+                    closed.set()
+        requests, responses = Queue(), Queue()
+        flags = {}
+        stop = threading.Event()
+        monkeypatch.setattr(main.app.state, 'request_queue', requests, raising=False)
+        monkeypatch.setattr(main.app.state, 'job_cancel_flags', flags, raising=False)
+        monkeypatch.setattr(main.app.state, 'executor', None, raising=False)
+        for name in ('worker_ready', 'worker_accepting', 'worker_failure_reason', 'worker_start_deadline'):
+            monkeypatch.setattr(main.app.state, name, None, raising=False)
+        monkeypatch.setattr(main, 'pending_streams', {})
+        monkeypatch.setattr(main, 'pending_results', {})
+        monkeypatch.setattr(main, 'pending_progress', {})
+        monkeypatch.setattr(main, '_worker_accepts_requests', lambda: True)
+        monkeypatch.setattr(main, '_get_cached_result', lambda *args: None)
+        monkeypatch.setattr(main, 'transcription_cache', SimpleNamespace(set=lambda *a, **k: None))
+        monkeypatch.setattr(mesh_whisper, 'create_remote_whisper_entry', lambda: mesh_whisper.RemoteWhisperModel(Client()))
+        monkeypatch.setattr(main, 'audio_duration_seconds', lambda _: 21)
+        monkeypatch.setattr(main, 'append_metric', lambda _: None)
+        monkeypatch.setattr(main, 'reset_cuda_peak_memory', lambda: None)
+        monkeypatch.setattr(main, 'peak_vram_mb', lambda: 0)
+        monkeypatch.setattr(main, 'torch', SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
+        worker = threading.Thread(target=main.model_worker, args=(requests, responses, stop, {}, flags))
+        worker.start()
+        listener = asyncio.create_task(main.response_listener(None, responses))
+        try:
+            deadline = time.time() + .5 if outcome == 'deadline' else None
+            response = await main._transcribe_impl(Upload(), 'large-v3', None, 5, 0., True, False, False,
+                                                   mesh_deadline=deadline)
+            first = json.loads(await asyncio.wait_for(anext(response.body_iterator), 3))
+            assert first['segment']['text'] == 'first'
+            assert not gate.is_set() and not closed.is_set()
+            if outcome == 'disconnect':
+                await response.body_iterator.aclose()
+            elif outcome == 'complete':
+                gate.set()
+                rest = [json.loads(item) async for item in response.body_iterator]
+                assert rest[-1]['result']['language'] == 'en'
+                assert rest[-1]['result']['language_probability'] == .95
+                assert flags == {}
+            else:
+                rest = [json.loads(item) async for item in response.body_iterator]
+                assert any('timeout' in item.get('error', '').lower() for item in rest)
+            assert await asyncio.to_thread(closed.wait, 3)
+            if outcome != 'complete':
+                assert len(calls) == 1
+        finally:
+            gate.set()
+            stop.set()
+            await asyncio.to_thread(worker.join, 3)
+            responses.put(None)
+            await asyncio.wait_for(listener, 3)
+        assert not worker.is_alive()
+    asyncio.run(run())
+
+@pytest.mark.parametrize('endpoint', ['web', 'openai'])
+@pytest.mark.parametrize('outcome', ['disconnect', 'deadline', 'complete'])
+def test_stream_endpoint_cancellation_and_sequence(monkeypatch, mesh_env, endpoint, outcome):
+    from types import SimpleNamespace
+    async def run():
+        class Upload:
+            filename = 'voice.wav'
+            async def read(self):
+                return b'fake audio'
+        sent = []
+        flags = {}
+        monkeypatch.setattr(main.app.state, 'request_queue', SimpleNamespace(put=sent.append), raising=False)
+        monkeypatch.setattr(main.app.state, 'job_cancel_flags', flags, raising=False)
+        monkeypatch.setattr(main, 'pending_streams', {})
+        monkeypatch.setattr(main, '_worker_accepts_requests', lambda: True)
+        monkeypatch.setattr(main, '_get_cached_result', lambda *args: None)
+        monkeypatch.setattr(main, '_require_openai_api_key', lambda request: None)
+        deadline = time.time() + .15 if outcome == 'deadline' else None
+        if endpoint == 'web':
+            response = await main._transcribe_impl(Upload(), 'large-v3', None, 5, 0., True, False, False,
+                                                   mesh_deadline=deadline)
+        else:
+            headers = {'x-mesh-deadline-unix-ms': str(int(deadline * 1000))} if deadline else {}
+            response = await main.openai_transcribe(SimpleNamespace(headers=headers), Upload(), model='large-v3',
+                language=None, temperature=0., response_format='json', chunking_strategy=None,
+                stream=True, vad_filter=False, cache=False, diarize=False, comment=None)
+        request_id = sent[0]['request_id']
+        assert flags[('stream', request_id)] is False
+        if endpoint == 'web':
+            response.body_iterator = main._capture_transcript_stream(response.body_iterator, 'test')
+            monkeypatch.setattr(main, '_fill_webui_transcript', lambda *args: None)
+        queue = main.pending_streams[request_id]
+        await queue.put({'segment': {'text': 'one'}})
+        first = await anext(response.body_iterator)
+        assert 'one' in first
+        if outcome == 'complete':
+            await queue.put({'segment': {'text': 'two'}})
+            await queue.put({'result': {'text': 'onetwo', 'language': 'en', 'served_model': 'large-v3'}})
+            await queue.put(None)
+            rest = [item async for item in response.body_iterator]
+            assert 'two' in rest[0] and 'onetwo' in rest[1]
+            if endpoint == 'openai':
+                events = [json.loads(item.removeprefix('data: ')) for item in [first, *rest]]
+                assert [e['type'] for e in events] == ['transcript.text.delta', 'transcript.text.delta', 'transcript.text.done']
+        elif outcome == 'deadline':
+            rest = [item async for item in response.body_iterator]
+            assert any('timeout' in item.lower() for item in rest)
+        else:
+            await response.body_iterator.aclose()
+        assert flags[('stream', request_id)] is True
+        assert request_id not in main.pending_streams
+    asyncio.run(run())
+
 
 def test_url_without_token_is_required_failure(monkeypatch):
     monkeypatch.setenv("WHISPER_COMPUTE_URL", "http://mesh.example")
@@ -222,7 +502,7 @@ def test_mesh_routing_supported_options(monkeypatch):
     assert main._mesh_whisper_remote("large-v3", {"web_job_key": "j", "words": True}) is False
     assert main._mesh_whisper_remote("large-v3", {"web_job_key": "j", "diarize": True}) is False
     assert main._mesh_whisper_remote("large-v3", {}) is True
-    assert main._mesh_whisper_remote("large-v3", {"stream": True}) is False
+    assert main._mesh_whisper_remote("large-v3", {"stream": True}) is True
     assert main._mesh_whisper_remote("tiny", web_request) is False
 
 def test_mesh_forwards_decode_options_and_segment_boundaries(tmp_path, stub_compute_client, mesh_env):
@@ -242,7 +522,8 @@ def test_mesh_forwards_decode_options_and_segment_boundaries(tmp_path, stub_comp
 
 @pytest.mark.parametrize('model,job', [('large-v3', None), ('large-v3', ('job', 1)),
                                       (main.OPENAI_WHISPER_INTERNAL_MODEL, None)])
-def test_worker_mesh_response_matches_local(tmp_path, monkeypatch, stub_compute_client, mesh_env, model, job):
+@pytest.mark.parametrize('stream', [False, True])
+def test_worker_mesh_response_matches_local(tmp_path, monkeypatch, stub_compute_client, mesh_env, model, job, stream):
     from queue import Queue
     from types import SimpleNamespace
     from metrics import transcription_response_payload
@@ -274,16 +555,18 @@ def test_worker_mesh_response_matches_local(tmp_path, monkeypatch, stub_compute_
             monkeypatch.delenv('WHISPER_COMPUTE_URL', raising=False)
         requests, responses = Queue(), Queue()
         requests.put({'request_id': 'test', 'model': model, 'audio_bytes': audio,
-                      'vad_filter': False, 'web_job_key': job})
+                      'vad_filter': False, 'web_job_key': job, 'stream': stream})
         deadline = time.monotonic() + 2
         main.model_worker(requests, responses, SimpleNamespace(is_set=lambda: time.monotonic() > deadline or any(i.get('final') for i in responses.queue)), {})
         result = next((i for i in responses.queue if i.get('final')), None)
         assert result is not None, list(responses.queue)
         assert 'result' in result, result
-        return transcription_response_payload(result['result'], 'verbose_json')
-    local, remote = run(False), run(True)
+        parts = [i['segment'] for i in responses.queue if 'segment' in i]
+        return transcription_response_payload(result['result'], 'verbose_json'), parts
+    (local, local_parts), (remote, remote_parts) = run(False), run(True)
     for key in ('text', 'language', 'segments', 'served_model'):
         assert remote[key] == local[key]
+    assert remote_parts == local_parts
     assert StubHTTPClient.sent_streams[-1].options == {
         'beam_size': 5, 'temperature': 0.0, 'condition_on_previous_text': False,
         'no_speech_threshold': main.WHISPER_NO_SPEECH_THRESHOLD,
@@ -346,7 +629,7 @@ def test_order_remote_then_local_never_reuses_remote_entry(stub_compute_client, 
 
     assert main._borrow_mesh_model("large-v3", {"web_job_key": "j", "words": True}) is None
     assert main._borrow_mesh_model("large-v3", {"web_job_key": "j", "diarize": True}) is None
-    assert main._borrow_mesh_model("large-v3", {"stream": True}) is None
+    assert isinstance(main._borrow_mesh_model("large-v3", {"stream": True}), mesh_whisper.RemoteWhisperModel)
 
     second = main._borrow_mesh_model("large-v3", {"web_job_key": "job-2"})
     assert isinstance(second, mesh_whisper.RemoteWhisperModel)
