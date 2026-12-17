@@ -278,7 +278,7 @@ async def _run_request(request, deadline, acquisition, function, *args):
         await _reconcile_pending()
 
 
-def _acquire_for_request(entry, cancelled, acquisition):
+def _acquire_for_request(entry, cancelled, acquisition, *, native=False):
     if cancelled.is_set():
         raise RequestCancelled()
     if hasattr(acquisition, 'payload'):
@@ -289,7 +289,10 @@ def _acquire_for_request(entry, cancelled, acquisition):
         if cancelled.is_set():
             raise RequestCancelled()
     try:
-        entry.acquire(cancellation=cancelled, acquisition=acquisition, cancel_check=check_cancelled)
+        if native:
+            entry.acquire(cancellation=cancelled, acquisition=acquisition)
+        else:
+            entry.acquire(cancellation=cancelled, acquisition=acquisition, cancel_check=check_cancelled)
     except RequestCancelled:
         outcome = getattr(acquisition, 'outcome', None)
         _retain_if_release_unknown(acquisition, outcome.lease if outcome else None)
@@ -455,7 +458,7 @@ def _diarization_events(fd, cancelled, acquisition, emit):
                     entry = ManagedModel(model_id='mesh-whisper-community-1', loader=promote,
                                          vram_mb=1536, gpu_priority=MODEL_PRIORITY.get(MODEL_NAME, 10) + 1,
                                          cpu_capable=False, ttl_seconds=TTL_SECONDS, client_id=CLIENT_ID)
-                    _acquire_for_request(entry, cancelled, acquisition)
+                    _acquire_for_request(entry, cancelled, acquisition, native=True)
                     model = scope.enter_context(entry.inference())
                     check()
                     turns = model.diarize(samples, hook=hook)

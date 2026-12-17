@@ -151,7 +151,7 @@ def test_managed_release_after_inference_even_on_failure(monkeypatch, tmp_path, 
             assert kwargs['model_id'] == 'mesh-whisper-community-1'
             assert kwargs['vram_mb'] == 1536
             self.loader = kwargs['loader']
-        def acquire(self, **kwargs):
+        def acquire(self, cancellation=None, acquisition=None):
             events.append('admit')
             self.model = self.loader()
         @contextmanager
@@ -184,10 +184,10 @@ def test_managed_queued_cancellation_never_infers(monkeypatch, tmp_path):
     class Entry:
         lease = None
         def __init__(self, **kwargs): pass
-        def acquire(self, *, cancellation, acquisition, cancel_check):
+        def acquire(self, cancellation=None, acquisition=None):
             entered.set()
             assert cancellation.wait(2)
-            cancel_check()
+            raise RuntimeError('acquisition cancelled')
         def inference(self): pytest.fail('must not enter inference')
         def release(self): calls.append('release')
     monkeypatch.setattr(provider, 'ManagedModel', Entry)
