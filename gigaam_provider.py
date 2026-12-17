@@ -27,7 +27,7 @@ import stat
 import tempfile
 import time
 import wave
-from contextlib import asynccontextmanager, ExitStack
+from contextlib import asynccontextmanager, contextmanager, ExitStack
 from dataclasses import dataclass
 from threading import Event, Lock
 import httpx
@@ -51,6 +51,8 @@ except Exception:
     AcquisitionError = RuntimeError
 
 logger = logging.getLogger("gigaam_provider")
+inference_logger = logging.getLogger("uvicorn.error.inference")
+inference_logger.setLevel(logging.INFO)
 
 MODEL_NAME = "gigaam-v3"
 WHISPER = 'large-v3'
@@ -111,6 +113,7 @@ class _ProviderState:
 
 state = _ProviderState()
 _request_lock = Lock()
+_community_lock = Lock()
 _unresolved_acquisitions = []
 _blocked_identities = set()
 _unresolved_lock = Lock()
@@ -209,7 +212,7 @@ async def _reconcile_pending():
 async def _idle_housekeeping():
     while True:
         await asyncio.sleep(RECONCILE_IDLE_SECONDS)
-        if not _request_lock.locked():
+        if not _request_lock.locked() and not _community_lock.locked():
             await _reconcile_pending()
 
 
@@ -373,6 +376,22 @@ def _decode_wav(wav_bytes: bytes, cancelled=None, acquisition=None) -> str:
     return text
 
 
+@contextmanager
+def _inference_log(model, device):
+    uuid = None
+    if device == 'cuda':
+        try:
+            uuid = str(torch.cuda.get_device_properties(0).uuid)
+        except Exception:
+            uuid = os.getenv('WHISPER_GPU_UUID')
+    start = time.time_ns()
+    try:
+        yield
+    finally:
+        inference_logger.info(json.dumps(dict(event='inference', model=model, device=device,
+                                              gpu_uuid=uuid, start_ns=start, end_ns=time.time_ns())))
+
+
 def _whisper_events(data, language, options, cancelled=None, acquisition=None, emit=None):
     with _request_lock:
         if state.whisper is None:
@@ -390,20 +409,21 @@ def _whisper_events(data, language, options, cancelled=None, acquisition=None, e
             events = []
             text = []
             try:
-                segments, info = model.transcribe(io.BytesIO(data), language=language, **options)
-                for i, seg in enumerate(segments):
-                    if cancelled is not None and cancelled.is_set():
-                        raise RequestCancelled()
-                    event = dict(type='transcript.text.delta', delta=seg.text, segment_id=str(i),
-                                 start=seg.start, end=seg.end)
-                    if options.get('word_timestamps'):
-                        event['words'] = [dict(start=w.start, end=w.end, word=w.word)
-                                          for w in (seg.words or [])]
-                    text.append(seg.text)
-                    if emit is not None:
-                        emit(event)
-                    else:
-                        events.append(event)
+                with _inference_log(WHISPER, 'cuda'):
+                    segments, info = model.transcribe(io.BytesIO(data), language=language, **options)
+                    for i, seg in enumerate(segments):
+                        if cancelled is not None and cancelled.is_set():
+                            raise RequestCancelled()
+                        event = dict(type='transcript.text.delta', delta=seg.text, segment_id=str(i),
+                                     start=seg.start, end=seg.end)
+                        if options.get('word_timestamps'):
+                            event['words'] = [dict(start=w.start, end=w.end, word=w.word)
+                                              for w in (seg.words or [])]
+                        text.append(seg.text)
+                        if emit is not None:
+                            emit(event)
+                        else:
+                            events.append(event)
                 event = dict(type='transcript.text.done', served_model=WHISPER,
                              text=''.join(text),
                              language=info.language, language_probability=info.language_probability)
@@ -433,7 +453,8 @@ def _diarization_events(fd, cancelled, acquisition, emit):
         if type(total) is int and type(completed) is int and 0 <= completed <= total:
             emit(dict(type='diarization.progress', step=str(step), total=total, completed=completed))
 
-    with (os.fdopen(fd, 'rb') if isinstance(fd, int) else fd) as source, _request_lock:
+    lock = _community_lock if os.getenv('WHISPER_MESH_PARALLEL') == '1' else _request_lock
+    with (os.fdopen(fd, 'rb') if isinstance(fd, int) else fd) as source, lock:
             check()
             samples = np.memmap(source, dtype='<f4', mode='c')
             model = Community1Model.from_pretrained('cpu')
@@ -461,11 +482,13 @@ def _diarization_events(fd, cancelled, acquisition, emit):
                     _acquire_for_request(entry, cancelled, acquisition, native=True)
                     model = scope.enter_context(entry.inference())
                     check()
-                    turns = model.diarize(samples, hook=hook)
+                    with _inference_log(COMMUNITY, 'cuda'):
+                        turns = model.diarize(samples, hook=hook)
                     check()
                     device = model.device
                 else:
-                    turns = model.diarize(samples, hook=hook)
+                    with _inference_log(COMMUNITY, 'cpu'):
+                        turns = model.diarize(samples, hook=hook)
                     check()
                     device = 'cpu'
             finally:
@@ -564,10 +587,11 @@ class _ClosingStreamingResponse(StreamingResponse):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    state.entry = _create_entry()
+    state.entry = None if os.getenv('WHISPER_STT_ONLY') == '1' else _create_entry()
     state.ready = False
     try:
-        state.entry.acquire()
+        if state.entry is not None:
+            state.entry.acquire()
         state.ready = True
         housekeeping = asyncio.create_task(_idle_housekeeping())
         logger.info("gigaam-v3 provider ready (client_id=%s, model_id=%s)", CLIENT_ID, BROKER_MODEL_ID)
@@ -622,14 +646,21 @@ async def transcriptions(
 ):
     if model not in (MODEL_NAME, WHISPER, COMMUNITY) or stream != (model in (WHISPER, COMMUNITY)):
         raise HTTPException(status_code=400, detail='expected gigaam-v3 or streaming large-v3')
+    if model == MODEL_NAME and os.getenv('WHISPER_STT_ONLY') == '1':
+        raise HTTPException(status_code=503, detail='gigaam-v3 unavailable on this node')
     if response_format != "json":
         raise HTTPException(status_code=400, detail="only response_format=json is served")
-    data = await file.read(MAX_UPLOAD_BYTES + 1)
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="file exceeds 1 MiB")
+    inline = model == COMMUNITY and os.getenv('WHISPER_MESH_PARALLEL') == '1' and file.filename == 'samples.f32'
+    limit = 16 * 1024 * 1024 if inline else MAX_UPLOAD_BYTES
+    data = await file.read(limit + 1)
+    if len(data) > limit:
+        raise HTTPException(status_code=413, detail='file exceeds upload limit')
     if not data:
         raise HTTPException(status_code=400, detail="empty file")
-    if model == COMMUNITY:
+    if inline:
+        if len(data) % 4:
+            raise HTTPException(status_code=400, detail='invalid PCM file')
+    elif model == COMMUNITY:
         spool = os.getenv('WHISPER_DIARIZATION_SPOOL')
         if not spool:
             raise HTTPException(status_code=503, detail='diarization spool disabled')
@@ -670,6 +701,16 @@ async def transcriptions(
         return _ClosingStreamingResponse(_stream_whisper(data, language, options, deadline, acquisition),
                                  media_type='text/event-stream')
     if model == COMMUNITY:
+        if inline:
+            source = tempfile.TemporaryFile()
+            try:
+                source.write(data)
+                source.seek(0)
+                return _ClosingStreamingResponse(_stream_whisper(source, None, None, deadline, acquisition, _diarization_events),
+                                                 resource=source, media_type='text/event-stream')
+            except BaseException:
+                source.close()
+                raise
         try:
             fd = os.open(os.path.join(spool, data.decode() + '.pcm'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             info = os.fstat(fd)

@@ -20,7 +20,7 @@ from markdown_it import MarkdownIt
 import json
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from typing import Optional
 import logging
 import traceback
@@ -1310,7 +1310,21 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
         terminal_payload = None
         job_key = request.get('web_job_key')
 
+        parallel_cancel = threading.Event()
+        parallel_future = None
+        parallel_pool = None
+        parallel_producer = None
+        parallel_owner = threading.get_ident()
+        placement_group = None
+
         def check_cancel():
+            if (parallel_future is not None and threading.get_ident() == parallel_owner
+                    and parallel_future.done()):
+                error = parallel_future.exception()
+                if error is not None:
+                    raise error
+            if parallel_cancel.is_set():
+                raise WebJobCancelled('Web job cancelled')
             if ((job_key is not None and cancel_flags is not None and cancel_flags.get(job_key, False))
                     or (cancel_flags is not None and cancel_flags.get(('stream', request_id), False))
                     or (request.get('mesh_deadline') is not None and time.time() >= request['mesh_deadline'])):
@@ -1379,6 +1393,8 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
             if os.getenv('WHISPER_COMPUTE_URL') and os.getenv('WHISPER_DIARIZATION_SPOOL'):
                 from mesh_diarization import RemoteDiarizer
                 model = RemoteDiarizer(cancel_check=check_cancel)
+                if placement_group is not None:
+                    model.placement_group = placement_group
                 diarization_device = model.device
                 execution_phase('diarization')
                 yield model
@@ -1509,19 +1525,34 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                         hooks['progress_hook'] = diarization_progress
                     if accepts_hooks or 'cancel_check' in parameters:
                         hooks['cancel_check'] = check_cancel
-                    speaker_turns = diarize_audio(temp_path, vad_filter=vad_filter,
-                                                 model_provider=diarization_model_provider, **hooks)
-                    check_cancel()
-                    if diarization_key:
-                        speaker_turns = checkpoint_put(diarization_key, 'turns', {'turns': speaker_turns})['turns']
+                    parallel_model = (OPENAI_DEFAULT_MODEL if requested_model_name == OPENAI_WHISPER_INTERNAL_MODEL
+                                      else model_name)
+                    parallel_enabled = (_is_truthy(os.getenv('WHISPER_MESH_PARALLEL', '0'))
+                                        and os.getenv('WHISPER_COMPUTE_URL')
+                                        and os.getenv('WHISPER_DIARIZATION_SPOOL')
+                                        and parallel_model == 'large-v3'
+                                        and _mesh_whisper_remote(parallel_model, request))
+                    if parallel_enabled:
+                        placement_group = uuid4().hex
+                        parallel_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='mesh-diarize')
+                        parallel_future = parallel_pool.submit(
+                            diarize_audio, temp_path, vad_filter=vad_filter,
+                            model_provider=diarization_model_provider, **hooks)
+                    else:
+                        speaker_turns = diarize_audio(temp_path, vad_filter=vad_filter,
+                                                     model_provider=diarization_model_provider, **hooks)
+                        check_cancel()
+                        if diarization_key:
+                            speaker_turns = checkpoint_put(diarization_key, 'turns', {'turns': speaker_turns})['turns']
                 else:
                     speaker_turns = saved_turns['turns']
                     diarization_reused = True
-                if diarization_key and checkpoint_store is not None:
+                if parallel_future is None and diarization_key and checkpoint_store is not None:
                     durable_checkpoint = max(durable_checkpoint, 2)
                     execution.advance(checkpoint=durable_checkpoint)
                 # Release the global pass before another request's quantum.
-                yield
+                if parallel_future is None:
+                    yield
             check_cancel()
             current_unit = 'final-model'
             execution_phase('preparing')
@@ -1552,6 +1583,8 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
 
             publish_progress('loading')
             model_entry, model = borrow_model(model_session)
+            if placement_group is not None:
+                model.placement_group = placement_group
             usage_dict[model_name] = usage_dict.get(model_name, 0) + 1
             if public_requested_model != model_name:
                 usage_dict[public_requested_model] = usage_dict.get(public_requested_model, 0) + 1
@@ -1561,6 +1594,25 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
             inference_started = time.perf_counter()
             all_segments = []
             all_words = []
+
+            def finish_diarization(wait=False):
+                nonlocal speaker_turns, parallel_future, durable_checkpoint
+                if parallel_future is None:
+                    return True
+                while wait or parallel_future.done():
+                    check_cancel()
+                    try:
+                        turns = parallel_future.result(timeout=.1 if wait else 0)
+                    except FutureTimeout:
+                        continue
+                    parallel_future = None
+                    speaker_turns = (checkpoint_put(diarization_key, 'turns', {'turns': turns})['turns']
+                                     if diarization_key else turns)
+                    if diarization_key and checkpoint_store is not None:
+                        durable_checkpoint = max(durable_checkpoint, 2)
+                        execution.advance(checkpoint=durable_checkpoint)
+                    return True
+                return False
 
             def _decode(current_beam: int):
                 """Decode the whole recording; faster-whisper decodes lazily."""
@@ -1583,14 +1635,74 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                     no_speech_threshold=WHISPER_NO_SPEECH_THRESHOLD,
                     log_prob_threshold=WHISPER_LOG_PROB_THRESHOLD,
                     compression_ratio_threshold=WHISPER_COMPRESSION_RATIO_THRESHOLD,
-                    **({'mesh_stream': True, 'cancel_check': check_cancel}
-                       if stream and _mesh_whisper_remote(model_name, request) else {}),
+                    **({'mesh_stream': bool(stream), 'cancel_check': check_cancel}
+                       if _mesh_whisper_remote(model_name, request) else {}),
                 )
                 decoded_segments = []
                 decoded_words = []
-                for seg in segments:
+                buffered = []
+
+                def flush():
+                    for data, words in buffered:
+                        attributed = attribute_segment(data, words, speaker_turns) if diarize else [data]
+                        decoded_segments.extend(attributed)
+                        decoded_words.extend(words)
+                        if stream or report_progress:
+                            for part in attributed:
+                                payload = {"request_id": request_id, "segment": part}
+                                if request.get("words", False):
+                                    payload["words"] = [w for w in words if w["start"] >= part["start"] and w["end"] <= part["end"]]
+                                response_queue.put(payload)
+                    buffered.clear()
+
+                def parallel_segments():
+                    nonlocal parallel_producer
+                    items = thread_queue.Queue()
+                    end = object()
+
+                    def consume():
+                        try:
+                            for item in segments:
+                                check_cancel()
+                                items.put((item, None))
+                        except BaseException as exc:
+                            items.put((end, exc))
+                        else:
+                            items.put((end, None))
+                        finally:
+                            close = getattr(segments, 'close', None)
+                            if close is not None:
+                                close()
+
+                    producer = threading.Thread(target=consume, name='mesh-asr')
+                    parallel_producer = producer
+                    producer.start()
+                    complete = False
+                    try:
+                        while True:
+                            check_cancel()
+                            if finish_diarization():
+                                flush()
+                            try:
+                                item, error = items.get(timeout=.05)
+                            except thread_queue.Empty:
+                                continue
+                            if item is end:
+                                if error is not None:
+                                    raise error
+                                complete = True
+                                return
+                            yield item
+                    finally:
+                        if not complete:
+                            parallel_cancel.set()
+                        producer.join()
+                        parallel_producer = None
+
+                source = parallel_segments() if parallel_future is not None else segments
+                for segment_index, seg in enumerate(source, 1):
                     check_cancel()
-                    execution.advance(progress=len(decoded_segments) + 1)
+                    execution.advance(progress=segment_index)
                     if ManagedModel is not None and isinstance(model_entry, ManagedModel):
                         model_entry.touch(active=True)
                     seg_text = (seg.text or "").strip()
@@ -1614,15 +1726,11 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                     else:
                         words = []
 
-                    attributed = attribute_segment(seg_data, words, speaker_turns) if diarize else [seg_data]
-                    decoded_segments.extend(attributed)
-                    decoded_words.extend(words)
-                    if stream or report_progress:
-                        for part in attributed:
-                            payload = {"request_id": request_id, "segment": part}
-                            if request.get("words", False):
-                                payload["words"] = [w for w in words if w["start"] >= part["start"] and w["end"] <= part["end"]]
-                            response_queue.put(payload)
+                    buffered.append((seg_data, words))
+                    if finish_diarization():
+                        flush()
+                finish_diarization(wait=True)
+                flush()
                 return decoded_segments, decoded_words, info
 
             chunked = (model_name == 'gigaam-v3' and getattr(model, 'supports_audio_chunks', False)
@@ -1813,6 +1921,11 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                 error_payload["retryable"] = e.retryable
             terminal_payload = error_payload
         finally:
+            if parallel_pool is not None:
+                parallel_cancel.set()
+                if parallel_producer is not None:
+                    parallel_producer.join()
+                parallel_pool.shutdown(wait=True, cancel_futures=True)
             # Drop worker-local references before marking the cached
             # model idle so broker eviction can actually free VRAM.
             model = None
