@@ -81,3 +81,17 @@ def test_archive_requires_expanded_revision_without_git(tmp_path):
         runtime.source_revision(tmp_path)
     marker.write_text('a' * 40 + '\n')
     assert runtime.source_revision(tmp_path) == 'a' * 40
+
+@pytest.mark.parametrize('configured,expected', [(None, '17654'), ('17655', '17655')])
+def test_provider_port_override(monkeypatch, configured, expected):
+    if configured is None:
+        monkeypatch.delenv('WHISPER_PROVIDER_PORT', raising=False)
+    else:
+        monkeypatch.setenv('WHISPER_PROVIDER_PORT', configured)
+    monkeypatch.setattr(runtime.sys, 'argv', ['runtime.py', 'provider'])
+    monkeypatch.setattr(runtime, 'checked_environment', lambda root: (dict(runtime.os.environ), {}))
+    monkeypatch.setattr(runtime.os, 'chdir', lambda root: None)
+    calls = []
+    monkeypatch.setattr(runtime.os, 'execve', lambda executable, args, env: calls.append(args))
+    assert runtime.main() == 0
+    assert calls[0][-4:] == ['--host', '127.0.0.1', '--port', expected]

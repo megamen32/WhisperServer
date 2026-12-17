@@ -183,8 +183,8 @@ def test_provider_unknown_failure_has_no_local_fallback(tmp_path, stub_compute_c
     path = write_wav(tmp_path / "fail.wav", 2)
     StubHTTPClient.script.append(RuntimeError("outcome unknown"))
     entry = create_remote_whisper_entry()
-    segments, _ = entry.transcribe(path, vad_filter=False)
     with pytest.raises(RuntimeError):
+        segments, _ = entry.transcribe(path, vad_filter=False)
         list(segments)
     assert len(StubHTTPClient.created) == 1  # no second client, no local decode
 
@@ -193,8 +193,8 @@ def test_wrong_served_model_is_rejected(tmp_path, stub_compute_client, mesh_env)
     path = write_wav(tmp_path / "wrong.wav", 2)
     StubHTTPClient.script.append([done_event("текст", served_model="tiny")])
     entry = create_remote_whisper_entry()
-    segments, _ = entry.transcribe(path, vad_filter=False)
     with pytest.raises(RuntimeError):
+        segments, _ = entry.transcribe(path, vad_filter=False)
         list(segments)
 
 
@@ -299,5 +299,48 @@ def test_standalone_entry_contract_unchanged(monkeypatch, stub_compute_client, m
     assert isinstance(segment, ParakeetSegment)
     assert isinstance(info, ParakeetInfo)
     assert segment.text == "готово"
-    assert info.language == "ru"
+    assert info.language == "unknown"
+    assert info.language_probability == 0.0
     assert getattr(segment, "words", ()) == ()
+
+@pytest.mark.parametrize('requested,detected,probability,expected', [
+    (None, 'en', 0.97, ('en', 0.97)),
+    ('ru', 'en', 0.97, ('ru', 1.0)),
+])
+def test_language_metadata_from_first_chunk(tmp_path, stub_compute_client, mesh_env, requested, detected, probability, expected):
+    path = write_wav(tmp_path / 'language.wav', 21)
+    StubHTTPClient.script.extend([
+        [{'type': 'transcript.text.delta', 'delta': 'hello', 'end': 3.5},
+         done_event('hello', language=detected, language_probability=probability)],
+        [{'type': 'transcript.text.delta', 'delta': 'again', 'end': 0.5},
+         done_event('again', language='de', language_probability=0.8)],
+    ])
+    segments, info = create_remote_whisper_entry().transcribe(path, language=requested)
+    assert (info.language, info.language_probability) == expected
+    assert len(StubHTTPClient.sent_streams) == 1
+    assert [(s.start, s.end, s.text) for s in segments] == [(0.0, 3.5, 'hello'), (20.0, 20.5, 'again')]
+
+@pytest.mark.parametrize('vad', [False, True])
+def test_leading_silence_uses_first_speech_language(tmp_path, monkeypatch, stub_compute_client, mesh_env, vad):
+    import gigaam_backend
+    path = write_wav(tmp_path / 'silence.wav', 22)
+    if vad:
+        monkeypatch.setattr(gigaam_backend, 'get_speech_timestamps', lambda audio, options: [{'start': 20 * SAMPLE_RATE, 'end': 22 * SAMPLE_RATE}])
+    else:
+        StubHTTPClient.script.append([done_event('', language='ru', language_probability=0.9)])
+    StubHTTPClient.script.append([{'type': 'transcript.text.delta', 'delta': 'hello', 'end': 1.5}, done_event('hello', language='en', language_probability=0.98)])
+    segments, info = create_remote_whisper_entry().transcribe(path, vad_filter=vad)
+    assert (info.language, info.language_probability) == ('en', 0.98)
+    assert [(s.start, s.end) for s in segments] == [(20.0, 21.5)]
+    assert len(StubHTTPClient.sent_streams) == (1 if vad else 2)
+
+def test_russian_timestamps_with_silence_gap(tmp_path, stub_compute_client, mesh_env):
+    path = write_wav(tmp_path / 'russian.wav', 42)
+    StubHTTPClient.script.extend([
+        [{'type': 'transcript.text.delta', 'delta': 'привет', 'end': 3.0}, done_event('привет', language='ru', language_probability=0.9)],
+        [done_event('', language='en', language_probability=0.2)],
+        [{'type': 'transcript.text.delta', 'delta': 'мир', 'end': 1.0}, done_event('мир', language='ru', language_probability=0.9)],
+    ])
+    segments, info = create_remote_whisper_entry().transcribe(path)
+    assert (info.language, info.language_probability) == ('ru', 0.9)
+    assert [(s.start, s.end, s.text) for s in segments] == [(0.0, 3.0, 'привет'), (40.0, 41.0, 'мир')]

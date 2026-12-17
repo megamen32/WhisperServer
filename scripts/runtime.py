@@ -151,7 +151,7 @@ def main():
             env, value = checked_environment(args.root)
             if args.command in ("run", "provider"):
                 os.chdir(args.root)
-                app, host, port = ("gigaam_provider:app", "127.0.0.1", 17654) if args.command == "provider" else ("main:app", args.host, args.port)
+                app, host, port = ("gigaam_provider:app", "127.0.0.1", int(env.get("WHISPER_PROVIDER_PORT", "17654"))) if args.command == "provider" else ("main:app", args.host, args.port)
                 os.execve(sys.executable, [sys.executable, "-m", "uvicorn", app,
                                           "--host", host, "--port", str(port)], env)
         print(json.dumps({key: value[key] for key in ("source_revision", "lock_sha256", "runtime_id", "library_dirs") if key in value}, indent=2))

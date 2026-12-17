@@ -161,24 +161,26 @@ def test_wrong_model_is_rejected(runtime):
     assert response.status_code == 400
 
 
-def test_large_v3_preserves_language_timing_and_releases_lease(runtime, monkeypatch):
+@pytest.mark.parametrize('language,detected,probability', [(None, 'en', 0.97), ('ru', 'ru', 1.0)])
+def test_large_v3_preserves_language_timing_and_releases_lease(runtime, monkeypatch, language, detected, probability):
     import json
 
     def decode(audio, **options):
         assert audio.read(4) == b'RIFF'
-        assert options['language'] == 'ru' and options['vad_filter'] is False
-        return iter([SimpleNamespace(text=' Привет', start=0.1, end=0.4)]), None
+        assert options['language'] == language and options['vad_filter'] is False
+        return iter([SimpleNamespace(text=' Привет', start=0.1, end=0.4)]), SimpleNamespace(language=detected, language_probability=probability)
 
     entry = FakeBroker(loader=lambda: SimpleNamespace(transcribe=decode))
     monkeypatch.setattr(provider, '_create_whisper_entry', lambda: entry, raising=False)
     with TestClient(provider.app) as client:
         response = client.post('/v1/audio/transcriptions', files={'file': ('clip.wav', make_wav())},
-                               data={'model': 'large-v3', 'stream': 'true', 'language': 'ru', 'vad_filter': 'false'})
+                               data={'model': 'large-v3', 'stream': 'true', 'vad_filter': 'false', **({'language': language} if language else {})})
         assert response.status_code == 200 and response.headers['content-type'].startswith('text/event-stream')
         delta, done = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith('data: ')]
         assert (delta['delta'], delta['start'], delta['end']) == (' Привет', 0.1, 0.4)
         assert done['type'] == 'transcript.text.done' and done['served_model'] == 'large-v3'
         assert done['text'] == delta['delta']
+        assert (done['language'], done['language_probability']) == (detected, probability)
         assert post(client).json() == {'text': 'привіт світ'}
     assert entry.model is None
 

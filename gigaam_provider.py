@@ -160,13 +160,14 @@ def _whisper_events(data, language, vad_filter):
         entry.acquire()
         with entry.inference() as model:
             entry.touch(active=True)
-            segments, _ = model.transcribe(io.BytesIO(data), language=language,
+            segments, info = model.transcribe(io.BytesIO(data), language=language,
                                            vad_filter=vad_filter, condition_on_previous_text=False,
                                            temperature=0.0)
             events = [dict(type='transcript.text.delta', delta=seg.text, segment_id=str(i),
                            start=seg.start, end=seg.end) for i, seg in enumerate(segments)]
     events.append(dict(type='transcript.text.done', served_model=WHISPER,
-                       text=''.join(event['delta'] for event in events)))
+                       text=''.join(event['delta'] for event in events),
+                       language=info.language, language_probability=info.language_probability))
     logger.info('decoded %s: %d bytes, %d segments', WHISPER, len(data), len(events) - 1)
     return events
 
