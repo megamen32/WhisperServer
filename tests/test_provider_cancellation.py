@@ -63,6 +63,7 @@ def test_cancel_after_grant_retains_lease_if_release_unconfirmed():
         def acquire(self, **kwargs): cancelled.set()
         def release(self): self.lease = None
     class Acquisition:
+        payload = dict(model_id='model', client_id='client', worker_id='worker', request_id='request')
         @staticmethod
         def _release_confirmed(lease): return False
     before = len(provider._unresolved_acquisitions)

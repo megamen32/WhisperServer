@@ -26,7 +26,9 @@ import tempfile
 import time
 import wave
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from threading import Event, Lock
+import httpx
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -40,7 +42,6 @@ torch = LazyImport("torch")
 GigaAMModel = LazyImport("gigaam_backend", "GigaAMModel")
 try:
     from cudabroker_client import CancellableAcquisition, ManagedModel
-    from cudabroker_client.lease import AcquisitionOutcome
     from cudabroker_client.managed import AcquisitionError
 except Exception:
     ManagedModel = None  # type: ignore[assignment]
@@ -108,6 +109,105 @@ class _ProviderState:
 state = _ProviderState()
 _request_lock = Lock()
 _unresolved_acquisitions = []
+_blocked_identities = set()
+_unresolved_lock = Lock()
+_reconcile_lock = Lock()
+RECONCILE_ATTEMPTS = 5
+RECONCILE_TOTAL_SECONDS = 30.0
+RECONCILE_CALL_SECONDS = 2.0
+RECONCILE_BACKOFF_SECONDS = 1.0
+RECONCILE_IDLE_SECONDS = 30.0
+RECONCILE_MAX_UNRESOLVED = 16
+_IDENTITY_KEYS = ('model_id', 'client_id', 'worker_id', 'request_id')
+
+@dataclass
+class _Unresolved:
+    acquisition: object
+    identity: dict
+    lease: object
+
+def _identity(acquisition):
+    return {key: acquisition.payload[key] for key in _IDENTITY_KEYS}
+
+def _identity_key(identity):
+    return tuple(identity[key] for key in _IDENTITY_KEYS)
+
+def _retain_unresolved(acquisition, lease):
+    identity = _identity(acquisition)
+    with _unresolved_lock:
+        _blocked_identities.add(_identity_key(identity))
+        for item in _unresolved_acquisitions:
+            if item.identity == identity:
+                if lease is not None:
+                    item.lease = lease
+                return
+        if len(_unresolved_acquisitions) >= RECONCILE_MAX_UNRESOLVED:
+            dropped = _unresolved_acquisitions.pop(0)
+            logger.error('Unresolved lease retention cap exceeded; dropped identity %s', dropped.identity)
+        _unresolved_acquisitions.append(_Unresolved(acquisition, identity, lease))
+
+async def _broker_request(acquisition, method, path, payload, timeout):
+    url = acquisition.transport.config.url.rstrip('/') + path
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.request(method, url, json=payload)
+        response.raise_for_status()
+        return response.json()
+
+async def _reconcile_one(item):
+    deadline = time.monotonic() + RECONCILE_TOTAL_SECONDS
+    async def call(method, path, payload=None):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError()
+        timeout = min(RECONCILE_CALL_SECONDS, remaining)
+        return await asyncio.wait_for(_broker_request(item.acquisition, method, path, payload, timeout), timeout)
+    async def absent():
+        status = await call('GET', '/v1/status')
+        lease_id = getattr(item.lease, 'lease_id', None)
+        return all(not (lease_id is not None and row.get('lease_id') == lease_id)
+                   and not all(row.get(k) == v for k, v in item.identity.items())
+                   for group in ('active_leases', 'queue') for row in status[group])
+    for attempt in range(RECONCILE_ATTEMPTS):
+        lease_id = getattr(item.lease, 'lease_id', None)
+        if lease_id is not None:
+            try:
+                await call('POST', '/v1/release', {'lease_id': lease_id})
+            except Exception:
+                pass
+        try:
+            response = await call('POST', '/v1/cancel', item.identity)
+            if response.get('status') in ('cancelled', 'not_found') and await absent():
+                return True
+        except Exception:
+            pass
+        remaining = deadline - time.monotonic()
+        if attempt + 1 < RECONCILE_ATTEMPTS and remaining > 0:
+            await asyncio.sleep(min(RECONCILE_BACKOFF_SECONDS * (attempt + 1), remaining))
+    try:
+        return await absent()
+    except Exception:
+        return False
+
+async def _reconcile_pending():
+    if not _reconcile_lock.acquire(blocking=False):
+        return
+    try:
+        with _unresolved_lock:
+            pending = list(_unresolved_acquisitions)
+        for item in pending:
+            if await _reconcile_one(item):
+                with _unresolved_lock:
+                    if item in _unresolved_acquisitions:
+                        _unresolved_acquisitions.remove(item)
+                logger.info('Reconciled broker request %s', item.identity)
+    finally:
+        _reconcile_lock.release()
+
+async def _idle_housekeeping():
+    while True:
+        await asyncio.sleep(RECONCILE_IDLE_SECONDS)
+        if not _request_lock.locked():
+            await _reconcile_pending()
 
 
 class RequestCancelled(Exception):
@@ -129,7 +229,7 @@ class _TrackedAcquisition:
 
 def _retain_if_release_unknown(acquisition, lease):
     if lease is not None and not acquisition._release_confirmed(lease):
-        _unresolved_acquisitions.append(AcquisitionOutcome('unknown', lease))
+        _retain_unresolved(acquisition, lease)
 
 
 def _deadline_seconds(headers):
@@ -150,7 +250,7 @@ async def _watch_request(request, deadline, cancelled, acquisition):
             cancelled.set()
             outcome = await asyncio.to_thread(acquisition.cancel)
             if outcome is not None and outcome.status == 'unknown':
-                _unresolved_acquisitions.append(outcome)
+                _retain_unresolved(acquisition, outcome.lease)
             return
         await asyncio.sleep(0.05)
 
@@ -172,11 +272,16 @@ async def _run_request(request, deadline, acquisition, function, *args):
         else:
             watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
+        await _reconcile_pending()
 
 
 def _acquire_for_request(entry, cancelled, acquisition):
     if cancelled.is_set():
         raise RequestCancelled()
+    if hasattr(acquisition, 'payload'):
+        with _unresolved_lock:
+            if _identity_key(_identity(acquisition)) in _blocked_identities:
+                raise RequestCancelled()
     def check_cancelled():
         if cancelled.is_set():
             raise RequestCancelled()
@@ -188,7 +293,7 @@ def _acquire_for_request(entry, cancelled, acquisition):
         raise
     except AcquisitionError as exc:
         if exc.outcome.status == 'unknown':
-            _unresolved_acquisitions.append(exc.outcome)
+            _retain_unresolved(acquisition, exc.outcome.lease)
         if cancelled.is_set():
             raise RequestCancelled() from exc
         raise
@@ -200,8 +305,10 @@ def _acquire_for_request(entry, cancelled, acquisition):
         raise RequestCancelled() from exc
     if cancelled.is_set():
         lease = getattr(entry, 'lease', None)
-        entry.release()
-        _retain_if_release_unknown(acquisition, lease)
+        try:
+            entry.release()
+        finally:
+            _retain_if_release_unknown(acquisition, lease)
         raise RequestCancelled()
 
 
@@ -294,10 +401,14 @@ async def lifespan(_app: FastAPI):
     try:
         state.entry.acquire()
         state.ready = True
+        housekeeping = asyncio.create_task(_idle_housekeeping())
         logger.info("gigaam-v3 provider ready (client_id=%s, model_id=%s)", CLIENT_ID, BROKER_MODEL_ID)
         yield
     finally:
         state.ready = False
+        if 'housekeeping' in locals():
+            housekeeping.cancel()
+            await asyncio.gather(housekeeping, return_exceptions=True)
         if state.whisper is not None:
             whisper, state.whisper = state.whisper, None
             try:
@@ -317,7 +428,9 @@ app = FastAPI(title="GigaAM-v3 provider", lifespan=lifespan)
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "model": MODEL_NAME, "ready": state.ready}
+    with _unresolved_lock:
+        unresolved = len(_unresolved_acquisitions)
+    return {"status": "ok", "model": MODEL_NAME, "ready": state.ready, "unresolved_leases": unresolved}
 
 
 @app.post("/v1/audio/transcriptions")

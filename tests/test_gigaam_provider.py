@@ -108,7 +108,7 @@ def test_health_reports_ready_after_startup(runtime):
     with TestClient(provider.app) as client:
         response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "model": "gigaam-v3", "ready": True}
+    assert response.json() == {"status": "ok", "model": "gigaam-v3", "ready": True, "unresolved_leases": 0}
 
 
 def test_transcription_returns_stripped_text_and_serializes(runtime):
