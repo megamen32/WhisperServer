@@ -237,6 +237,9 @@ async def transcriptions(
                 raise ValueError('vad_parameters must be an object')
         except ValueError:
             raise HTTPException(status_code=400, detail='invalid vad_parameters') from None
+        if vad_filter and vad_options is None:
+            vad_options = {'threshold': 0.5, 'min_speech_duration_ms': 250,
+                           'min_silence_duration_ms': 700, 'speech_pad_ms': 200}
         options = dict(beam_size=beam_size, temperature=temperature, word_timestamps=False,
                        condition_on_previous_text=condition_on_previous_text, vad_filter=vad_filter, vad_parameters=vad_options,
                        no_speech_threshold=no_speech_threshold, log_prob_threshold=log_prob_threshold,

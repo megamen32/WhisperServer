@@ -205,6 +205,19 @@ def test_whisper_provider_forwards_decode_options(runtime, monkeypatch):
                     'no_speech_threshold': 0.3, 'log_prob_threshold': -0.5,
                     'compression_ratio_threshold': 1.8}
 
+def test_whisper_provider_vad_defaults_match_web(runtime, monkeypatch):
+    seen = {}
+    def decode(audio, **options):
+        seen.update(options)
+        return iter([]), SimpleNamespace(language='en', language_probability=1.0)
+    monkeypatch.setattr(provider, '_create_whisper_entry', lambda: FakeBroker(loader=lambda: SimpleNamespace(transcribe=decode)))
+    with TestClient(provider.app) as client:
+        response = client.post('/v1/audio/transcriptions', files={'file': ('clip.wav', make_wav())},
+                               data={'model': 'large-v3', 'stream': 'true'})
+    assert response.status_code == 200
+    assert seen['vad_parameters'] == {'threshold': 0.5, 'min_speech_duration_ms': 250,
+                                      'min_silence_duration_ms': 700, 'speech_pad_ms': 200}
+
 
 def test_wrong_response_format_is_rejected(runtime):
     with TestClient(provider.app) as client:
