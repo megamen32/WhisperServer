@@ -367,7 +367,7 @@ def _decode_wav(wav_bytes: bytes, cancelled=None, acquisition=None) -> str:
     return text
 
 
-def _whisper_events(data, language, options, cancelled=None, acquisition=None):
+def _whisper_events(data, language, options, cancelled=None, acquisition=None, emit=None):
     with _request_lock:
         if state.whisper is None:
             state.whisper = _create_whisper_entry()
@@ -380,18 +380,100 @@ def _whisper_events(data, language, options, cancelled=None, acquisition=None):
             if cancelled is not None and cancelled.is_set():
                 raise RequestCancelled()
             entry.touch(active=True)
-            segments, info = model.transcribe(io.BytesIO(data), language=language, **options)
+            segments = None
             events = []
-            for i, seg in enumerate(segments):
-                if cancelled is not None and cancelled.is_set():
-                    raise RequestCancelled()
-                events.append(dict(type='transcript.text.delta', delta=seg.text, segment_id=str(i),
-                                   start=seg.start, end=seg.end))
-    events.append(dict(type='transcript.text.done', served_model=WHISPER,
-                       text=''.join(event['delta'] for event in events),
-                       language=info.language, language_probability=info.language_probability))
-    logger.info('decoded %s: %d bytes, %d segments', WHISPER, len(data), len(events) - 1)
+            text = []
+            try:
+                segments, info = model.transcribe(io.BytesIO(data), language=language, **options)
+                for i, seg in enumerate(segments):
+                    if cancelled is not None and cancelled.is_set():
+                        raise RequestCancelled()
+                    event = dict(type='transcript.text.delta', delta=seg.text, segment_id=str(i),
+                                 start=seg.start, end=seg.end)
+                    text.append(seg.text)
+                    if emit is not None:
+                        emit(event)
+                    else:
+                        events.append(event)
+                event = dict(type='transcript.text.done', served_model=WHISPER,
+                             text=''.join(text),
+                             language=info.language, language_probability=info.language_probability)
+                if emit is not None:
+                    emit(event)
+                else:
+                    events.append(event)
+            finally:
+                if segments is not None and hasattr(segments, 'close'):
+                    segments.close()
+                entry.touch(active=False)
+    logger.info('decoded %s: %d bytes', WHISPER, len(data))
     return events
+
+
+async def _stream_whisper(data, language, options, deadline, acquisition):
+    cancelled = Event()
+    proceed = Event()
+    queue = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+
+    def emit(event):
+        loop.call_soon_threadsafe(queue.put_nowait, event)
+        while not proceed.wait(0.05):
+            if cancelled.is_set():
+                raise RequestCancelled()
+        proceed.clear()
+        if cancelled.is_set():
+            raise RequestCancelled()
+
+    def run():
+        try:
+            _whisper_events(data, language, options, cancelled, acquisition, emit)
+        except RequestCancelled:
+            pass
+        except Exception as exc:
+            loop.call_soon_threadsafe(queue.put_nowait, exc)
+        finally:
+            loop.call_soon_threadsafe(queue.put_nowait, None)
+
+    worker = asyncio.create_task(asyncio.to_thread(run))
+    async def watch_deadline():
+        if deadline is not None:
+            await asyncio.sleep(max(0, deadline - time.time()))
+            cancelled.set()
+            outcome = await asyncio.to_thread(acquisition.cancel)
+            if outcome is not None and outcome.status == 'unknown':
+                _retain_unresolved(acquisition, outcome.lease)
+    watcher = asyncio.create_task(watch_deadline())
+    complete = False
+    try:
+        while True:
+            event = await queue.get()
+            if event is None:
+                complete = True
+                break
+            if isinstance(event, Exception):
+                raise event
+            yield f'data: {json.dumps(event)}\n\n'
+            proceed.set()
+    finally:
+        if not complete:
+            cancelled.set()
+            proceed.set()
+            outcome = await asyncio.shield(asyncio.to_thread(acquisition.cancel))
+            if outcome is not None and outcome.status == 'unknown':
+                _retain_unresolved(acquisition, outcome.lease)
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+        await asyncio.shield(worker)
+        await _reconcile_pending()
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.body_iterator.aclose()
 
 
 @asynccontextmanager
@@ -491,11 +573,7 @@ async def transcriptions(
                        compression_ratio_threshold=compression_ratio_threshold)
         if initial_prompt is not None:
             options['initial_prompt'] = initial_prompt
-        try:
-            events = await _run_request(request, deadline, acquisition, _whisper_events, data, language, options)
-        except RequestCancelled:
-            raise HTTPException(status_code=408, detail='request cancelled') from None
-        return StreamingResponse((f'data: {json.dumps(event)}\n\n' for event in events),
+        return _ClosingStreamingResponse(_stream_whisper(data, language, options, deadline, acquisition),
                                  media_type='text/event-stream')
     try:
         text = await _run_request(request, deadline, acquisition, _decode_wav, data)
