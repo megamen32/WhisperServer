@@ -22,10 +22,12 @@ import io
 import json
 import logging
 import os
+import re
+import stat
 import tempfile
 import time
 import wave
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, ExitStack
 from dataclasses import dataclass
 from threading import Event, Lock
 import httpx
@@ -52,6 +54,7 @@ logger = logging.getLogger("gigaam_provider")
 
 MODEL_NAME = "gigaam-v3"
 WHISPER = 'large-v3'
+COMMUNITY = 'whisper-community-1'
 SAMPLE_RATE = 16000
 MAX_SECONDS = 20.0
 MAX_UPLOAD_BYTES = 1024 * 1024
@@ -390,6 +393,9 @@ def _whisper_events(data, language, options, cancelled=None, acquisition=None, e
                         raise RequestCancelled()
                     event = dict(type='transcript.text.delta', delta=seg.text, segment_id=str(i),
                                  start=seg.start, end=seg.end)
+                    if options.get('word_timestamps'):
+                        event['words'] = [dict(start=w.start, end=w.end, word=w.word)
+                                          for w in (seg.words or [])]
                     text.append(seg.text)
                     if emit is not None:
                         emit(event)
@@ -410,7 +416,73 @@ def _whisper_events(data, language, options, cancelled=None, acquisition=None, e
     return events
 
 
-async def _stream_whisper(data, language, options, deadline, acquisition):
+def _diarization_events(fd, cancelled, acquisition, emit):
+    import numpy as np
+    from diarization_backend import Community1Model
+
+    def check():
+        if cancelled.is_set():
+            raise RequestCancelled()
+
+    def hook(step, *args, **kwargs):
+        check()
+        total, completed = kwargs.get('total'), kwargs.get('completed')
+        if type(total) is int and type(completed) is int and 0 <= completed <= total:
+            emit(dict(type='diarization.progress', step=str(step), total=total, completed=completed))
+
+    with (os.fdopen(fd, 'rb') if isinstance(fd, int) else fd) as source, _request_lock:
+            check()
+            samples = np.memmap(source, dtype='<f4', mode='c')
+            model = Community1Model.from_pretrained('cpu')
+            entry = None
+            scope = ExitStack()
+            try:
+                check()
+                device = os.getenv('WHISPER_DIARIZATION_DEVICE', 'cuda').strip().lower()
+                use_cuda = device != 'cpu' and torch.cuda.is_available()
+                if use_cuda and device == 'auto':
+                    try:
+                        free, _ = torch.cuda.mem_get_info()
+                        use_cuda = free >= (1536 + int(os.getenv('WHISPER_VRAM_HEADROOM_MB', '768'))) * 1024 ** 2
+                    except Exception:
+                        pass
+                if use_cuda:
+                    if ManagedModel is None:
+                        raise RuntimeError('Community-1 GPU requires cudabroker_client')
+                    def promote():
+                        check()
+                        return model.to_device('cuda')
+                    entry = ManagedModel(model_id='mesh-whisper-community-1', loader=promote,
+                                         vram_mb=1536, gpu_priority=MODEL_PRIORITY.get(MODEL_NAME, 10) + 1,
+                                         cpu_capable=False, ttl_seconds=TTL_SECONDS, client_id=CLIENT_ID)
+                    _acquire_for_request(entry, cancelled, acquisition)
+                    model = scope.enter_context(entry.inference())
+                    check()
+                    turns = model.diarize(samples, hook=hook)
+                    check()
+                    device = model.device
+                else:
+                    turns = model.diarize(samples, hook=hook)
+                    check()
+                    device = 'cpu'
+            finally:
+                try:
+                    if model is not None:
+                        model.unload()
+                finally:
+                    try:
+                        scope.close()
+                    finally:
+                        if entry is not None:
+                            lease = getattr(entry, 'lease', None)
+                            try:
+                                entry.release()
+                            finally:
+                                _retain_if_release_unknown(acquisition, lease)
+            emit(dict(type='transcript.text.done', served_model=COMMUNITY, turns=turns, device=device))
+
+
+async def _stream_whisper(data, language, options, deadline, acquisition, function=None):
     cancelled = Event()
     proceed = Event()
     queue = asyncio.Queue()
@@ -427,7 +499,10 @@ async def _stream_whisper(data, language, options, deadline, acquisition):
 
     def run():
         try:
-            _whisper_events(data, language, options, cancelled, acquisition, emit)
+            if function is None:
+                _whisper_events(data, language, options, cancelled, acquisition, emit)
+            else:
+                function(data, cancelled, acquisition, emit)
         except RequestCancelled:
             pass
         except Exception as exc:
@@ -469,11 +544,19 @@ async def _stream_whisper(data, language, options, deadline, acquisition):
 
 
 class _ClosingStreamingResponse(StreamingResponse):
+    def __init__(self, *args, resource=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.resource = resource
+
     async def __call__(self, scope, receive, send):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self.body_iterator.aclose()
+            try:
+                await self.body_iterator.aclose()
+            finally:
+                if self.resource is not None:
+                    self.resource.close()
 
 
 @asynccontextmanager
@@ -523,6 +606,7 @@ async def transcriptions(
     response_format: str = Form("json"),
     language: str | None = Form(None),
     stream: bool = Form(False),
+    word_timestamps: bool = Form(False),
     vad_filter: bool = Form(True),
     vad_parameters: str | None = Form(None),
     beam_size: int = Form(5),
@@ -533,7 +617,7 @@ async def transcriptions(
     log_prob_threshold: float = Form(-1.0),
     compression_ratio_threshold: float = Form(2.4),
 ):
-    if model not in (MODEL_NAME, WHISPER) or stream != (model == WHISPER):
+    if model not in (MODEL_NAME, WHISPER, COMMUNITY) or stream != (model in (WHISPER, COMMUNITY)):
         raise HTTPException(status_code=400, detail='expected gigaam-v3 or streaming large-v3')
     if response_format != "json":
         raise HTTPException(status_code=400, detail="only response_format=json is served")
@@ -542,7 +626,14 @@ async def transcriptions(
         raise HTTPException(status_code=413, detail="file exceeds 1 MiB")
     if not data:
         raise HTTPException(status_code=400, detail="empty file")
-    _validate_wav(data)
+    if model == COMMUNITY:
+        spool = os.getenv('WHISPER_DIARIZATION_SPOOL')
+        if not spool:
+            raise HTTPException(status_code=503, detail='diarization spool disabled')
+        if re.fullmatch(b'[0-9a-f]{32}', data) is None:
+            raise HTTPException(status_code=400, detail='invalid spool identifier')
+    else:
+        _validate_wav(data)
     try:
         deadline = _deadline_seconds(request.headers)
     except ValueError:
@@ -551,10 +642,10 @@ async def transcriptions(
         raise HTTPException(status_code=503, detail='cancellable broker client unavailable')
     whisper = model == WHISPER
     acquisition = _TrackedAcquisition(CancellableAcquisition(
-        'mesh-whisper-large-v3' if whisper else BROKER_MODEL_ID,
-        vram_mb=5200 if whisper else VRAM_MB,
-        gpu_priority=MODEL_PRIORITY[WHISPER] if whisper else MODEL_PRIORITY.get(MODEL_NAME, 0),
-        cpu_capable=not whisper, ttl_seconds=120 if whisper else TTL_SECONDS,
+        'mesh-whisper-community-1' if model == COMMUNITY else 'mesh-whisper-large-v3' if whisper else BROKER_MODEL_ID,
+        vram_mb=1536 if model == COMMUNITY else 5200 if whisper else VRAM_MB,
+        gpu_priority=MODEL_PRIORITY.get(MODEL_NAME, 10) + 1 if model == COMMUNITY else MODEL_PRIORITY[WHISPER] if whisper else MODEL_PRIORITY.get(MODEL_NAME, 0),
+        cpu_capable=model != COMMUNITY and not whisper, ttl_seconds=120 if whisper else TTL_SECONDS,
         client_id=CLIENT_ID,
     ))
     if model == WHISPER:
@@ -567,7 +658,7 @@ async def transcriptions(
         if vad_filter and vad_options is None:
             vad_options = {'threshold': 0.5, 'min_speech_duration_ms': 250,
                            'min_silence_duration_ms': 700, 'speech_pad_ms': 200}
-        options = dict(beam_size=beam_size, temperature=temperature, word_timestamps=False,
+        options = dict(beam_size=beam_size, temperature=temperature, word_timestamps=word_timestamps,
                        condition_on_previous_text=condition_on_previous_text, vad_filter=vad_filter, vad_parameters=vad_options,
                        no_speech_threshold=no_speech_threshold, log_prob_threshold=log_prob_threshold,
                        compression_ratio_threshold=compression_ratio_threshold)
@@ -575,6 +666,19 @@ async def transcriptions(
             options['initial_prompt'] = initial_prompt
         return _ClosingStreamingResponse(_stream_whisper(data, language, options, deadline, acquisition),
                                  media_type='text/event-stream')
+    if model == COMMUNITY:
+        try:
+            fd = os.open(os.path.join(spool, data.decode() + '.pcm'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            info = os.fstat(fd)
+            from diarization_backend import MAX_PCM_BYTES
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_PCM_BYTES or info.st_size % 4:
+                os.close(fd)
+                raise ValueError('invalid PCM file')
+        except (OSError, ValueError):
+            raise HTTPException(status_code=400, detail='invalid PCM file') from None
+        source = os.fdopen(fd, 'rb')
+        return _ClosingStreamingResponse(_stream_whisper(source, None, None, deadline, acquisition, _diarization_events),
+                                         resource=source, media_type='text/event-stream')
     try:
         text = await _run_request(request, deadline, acquisition, _decode_wav, data)
     except RequestCancelled:

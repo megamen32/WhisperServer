@@ -73,8 +73,21 @@ def test_diarization_cache_is_separate_and_old_keys_stay_valid():
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_worker_returns_labelled_segments_and_words(monkeypatch, tmp_path, stream):
+@pytest.mark.parametrize("remote", [False, True])
+def test_worker_returns_labelled_segments_and_words(monkeypatch, tmp_path, stream, remote):
     from threading import Event
+    import sys
+    monkeypatch.setattr(main, 'torch', SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
+    monkeypatch.delenv('WHISPER_COMPUTE_URL', raising=False)
+    if remote:
+        monkeypatch.setenv('WHISPER_COMPUTE_URL', 'http://mesh.invalid')
+        monkeypatch.setenv('WHISPER_DIARIZATION_SPOOL', str(tmp_path))
+        class RemoteDiarizer:
+            def __init__(self, cancel_check):
+                cancel_check()
+                self.device = 'remote-cpu'
+        monkeypatch.setitem(sys.modules, 'mesh_diarization', SimpleNamespace(RemoteDiarizer=RemoteDiarizer))
+        monkeypatch.setattr(main, '_borrow_mesh_model', lambda *args: None)
     monkeypatch.setenv('WHISPER_CHECKPOINT_DB', str(tmp_path / 'checkpoints.sqlite'))
     monkeypatch.setenv('WHISPER_PCM_DIR', str(tmp_path / 'pcm'))
     options = []
@@ -84,7 +97,12 @@ def test_worker_returns_labelled_segments_and_words(monkeypatch, tmp_path, strea
             words = [SimpleNamespace(start=.1, end=.8, word=" Привет"),
                      SimpleNamespace(start=1.1, end=1.8, word=" Пока")]
             return [SimpleNamespace(start=0, end=2, text="Привет Пока", words=words)], SimpleNamespace(language="ru", language_probability=1)
-    monkeypatch.setattr(main, "diarize_audio", lambda p, **k: TURNS)
+    def diarize(p, **kwargs):
+        if remote:
+            with kwargs['model_provider']() as model:
+                assert isinstance(model, RemoteDiarizer)
+        return TURNS
+    monkeypatch.setattr(main, "diarize_audio", diarize)
     monkeypatch.setattr(main, "_create_model_entry", lambda p: ASR())
     monkeypatch.setattr(main, "ManagedModel", None)
     monkeypatch.setattr(main, "audio_duration_seconds", lambda p: 4)
@@ -106,6 +124,7 @@ def test_worker_returns_labelled_segments_and_words(monkeypatch, tmp_path, strea
         if not message.get("__worker_ready__"):
             messages.append(message)
     result = messages[-1]["result"]
+    assert result['diarization_device'] == ('remote-cpu' if remote else 'cpu')
     assert options[0]["word_timestamps"] is True
     assert [s["speaker"] for s in result["segments"]] == ["SPEAKER_00", "SPEAKER_01"]
     assert result["speaker_text"] == "Спикер 1: Привет\nСпикер 2: Пока"

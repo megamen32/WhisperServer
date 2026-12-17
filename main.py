@@ -738,12 +738,10 @@ def _load_model(model_name: str, device: str, compute_type: str):
 
 
 def _mesh_whisper_remote(model_name: str, request: dict) -> bool:
-    """Route large-v3 without words or diarization to the mesh.
+    """Route large-v3 to the mesh when configured.
 
     The provider runs a separate app and cannot recurse into this worker.
     """
-    if request.get("words") or request.get("diarize"):
-        return False
     from mesh_whisper import is_mesh_whisper
     return is_mesh_whisper(model_name)
 
@@ -1376,7 +1374,16 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
 
         @contextmanager
         def diarization_model_provider():
+            nonlocal diarization_device
             check_cancel()
+            if os.getenv('WHISPER_COMPUTE_URL') and os.getenv('WHISPER_DIARIZATION_SPOOL'):
+                from mesh_diarization import RemoteDiarizer
+                model = RemoteDiarizer(cancel_check=check_cancel)
+                diarization_device = model.device
+                execution_phase('diarization')
+                yield model
+                diarization_device = model.device
+                return
             parameters = inspect.signature(_diarization_model_session).parameters
             accepts_hooks = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
             hooks = {}
@@ -1393,6 +1400,7 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                 finally:
                     borrowed = None
 
+        diarization_device = None
         try:
             execution_phase('preparing')
             check_cancel()
@@ -1778,7 +1786,7 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                 result["speaker_text"] = speaker_text(all_segments)
                 result["speaker_turns"] = speaker_turns
                 result["diarization_model"] = "pyannote/speaker-diarization-community-1"
-                result["diarization_device"] = "cuda" if torch.cuda.is_available() else "cpu"
+                result["diarization_device"] = diarization_device or ("cuda" if torch.cuda.is_available() else "cpu")
 
             if cache_key:
                 transcription_cache.set(cache_key, result, expire=CACHE_TTL)

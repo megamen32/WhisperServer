@@ -123,7 +123,7 @@ def test_absent_env_is_no_change(monkeypatch):
 
 @pytest.mark.parametrize('job_key', [None, 'job-1'])
 @pytest.mark.parametrize('words,diarize,expected', [
-    (False, False, True), (True, False, False), (False, True, False),
+    (False, False, True), (True, False, True), (False, True, True),
 ])
 def test_stream_routing_respects_local_features(monkeypatch, job_key, words, diarize, expected):
     monkeypatch.setenv('WHISPER_COMPUTE_URL', 'http://mesh.example')
@@ -480,13 +480,35 @@ def test_wrong_served_model_is_rejected(tmp_path, stub_compute_client, mesh_env)
         list(segments)
 
 
-def test_unsupported_word_timestamps_are_a_tripwire(tmp_path, stub_compute_client, mesh_env):
+def test_word_timestamps_are_preserved(tmp_path, stub_compute_client, mesh_env):
     path = write_wav(tmp_path / "words.wav", 2)
     entry = create_remote_whisper_entry()
-    with pytest.raises(RuntimeError) as exc:
-        entry.transcribe(path, vad_filter=False, word_timestamps=True)
-    assert "word" in str(exc.value).lower()
-    assert StubHTTPClient.sent_streams == []  # nothing was sent to the provider
+    StubHTTPClient.script.append([{'type': 'transcript.text.delta', 'delta': 'hello', 'end': 1, 'words': [{'start': .1, 'end': .8, 'word': 'hello'}]}, done_event('hello')])
+    segments, _ = entry.transcribe(path, vad_filter=False, word_timestamps=True)
+    assert list(segments)[0].words[0].word == 'hello'
+    assert StubHTTPClient.sent_streams[0].options['word_timestamps'] is True
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_words_keep_chunk_offsets(tmp_path, stub_compute_client, mesh_env, stream):
+    path = write_wav(tmp_path / 'long.wav', 21)
+    for text in ('first', 'second'):
+        StubHTTPClient.script.append([{'type': 'transcript.text.delta', 'delta': text, 'end': 1,
+                                       'words': [{'start': .1, 'end': .8, 'word': text}]}, done_event(text)])
+    segments, _ = create_remote_whisper_entry().transcribe(path, word_timestamps=True, mesh_stream=stream)
+    segments = list(segments)
+    assert [s.words[0].word for s in segments] == ['first', 'second']
+    assert segments[1].words[0].start == pytest.approx(20.1)
+
+
+@pytest.mark.parametrize('words', [None, [], [{'start': 0, 'end': float('nan'), 'word': 'hello'}],
+                                    [{'start': 1, 'end': 0, 'word': 'hello'}]])
+def test_invalid_words_fail(tmp_path, stub_compute_client, mesh_env, words):
+    path = write_wav(tmp_path / 'bad.wav', 2)
+    StubHTTPClient.script.append([{'type': 'transcript.text.delta', 'delta': 'hello', 'end': 1, 'words': words}, done_event('hello')])
+    with pytest.raises(RuntimeError, match='word'):
+        segments, _ = create_remote_whisper_entry().transcribe(path, word_timestamps=True)
+        list(segments)
 
 
 def test_mesh_routing_supported_options(monkeypatch):
@@ -499,8 +521,8 @@ def test_mesh_routing_supported_options(monkeypatch):
     assert main._mesh_whisper_remote("large-v3", web_request) is True
     # Word timestamps and diarization are unsupported by the provider SSE: the
     # exact local path serves them instead of silently degrading.
-    assert main._mesh_whisper_remote("large-v3", {"web_job_key": "j", "words": True}) is False
-    assert main._mesh_whisper_remote("large-v3", {"web_job_key": "j", "diarize": True}) is False
+    assert main._mesh_whisper_remote("large-v3", {"web_job_key": "j", "words": True}) is True
+    assert main._mesh_whisper_remote("large-v3", {"web_job_key": "j", "diarize": True}) is True
     assert main._mesh_whisper_remote("large-v3", {}) is True
     assert main._mesh_whisper_remote("large-v3", {"stream": True}) is True
     assert main._mesh_whisper_remote("tiny", web_request) is False
@@ -627,8 +649,8 @@ def test_order_remote_then_local_never_reuses_remote_entry(stub_compute_client, 
     first = main._borrow_mesh_model("large-v3", {"web_job_key": "job-1"})
     assert isinstance(first, mesh_whisper.RemoteWhisperModel)
 
-    assert main._borrow_mesh_model("large-v3", {"web_job_key": "j", "words": True}) is None
-    assert main._borrow_mesh_model("large-v3", {"web_job_key": "j", "diarize": True}) is None
+    assert main._borrow_mesh_model("large-v3", {"web_job_key": "j", "words": True}) is not None
+    assert main._borrow_mesh_model("large-v3", {"web_job_key": "j", "diarize": True}) is not None
     assert isinstance(main._borrow_mesh_model("large-v3", {"stream": True}), mesh_whisper.RemoteWhisperModel)
 
     second = main._borrow_mesh_model("large-v3", {"web_job_key": "job-2"})

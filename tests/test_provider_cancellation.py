@@ -51,7 +51,9 @@ def test_expired_deadline_sends_cancellation():
     assert seen == ['cancel']
 
 
-def test_cancel_after_grant_retains_lease_if_release_unconfirmed():
+def test_cancel_after_grant_retains_lease_if_release_unconfirmed(monkeypatch):
+    monkeypatch.setattr(provider, '_unresolved_acquisitions', [])
+    monkeypatch.setattr(provider, '_blocked_identities', set())
     from cudabroker_client.transport import TransportResponse
     from cudabroker_client.lease import LeaseHandle
     class Transport:
