@@ -184,6 +184,27 @@ def test_large_v3_preserves_language_timing_and_releases_lease(runtime, monkeypa
         assert post(client).json() == {'text': 'привіт світ'}
     assert entry.model is None
 
+def test_whisper_provider_forwards_decode_options(runtime, monkeypatch):
+    seen = {}
+    def decode(audio, **options):
+        seen.update(options)
+        return iter([]), SimpleNamespace(language='en', language_probability=1.0)
+    monkeypatch.setattr(provider, '_create_whisper_entry', lambda: FakeBroker(loader=lambda: SimpleNamespace(transcribe=decode)))
+    with TestClient(provider.app) as client:
+        response = client.post('/v1/audio/transcriptions', files={'file': ('clip.wav', make_wav())}, data={
+            'model': 'large-v3', 'stream': 'true', 'beam_size': '3', 'temperature': '0.4',
+            'vad_filter': 'true', 'vad_parameters': '{"threshold": 0.7}',
+            'condition_on_previous_text': 'true', 'initial_prompt': 'example',
+            'no_speech_threshold': '0.3', 'log_prob_threshold': '-0.5',
+            'compression_ratio_threshold': '1.8',
+        })
+    assert response.status_code == 200
+    assert seen == {'language': None, 'beam_size': 3, 'temperature': 0.4,
+                    'word_timestamps': False, 'condition_on_previous_text': True, 'initial_prompt': 'example',
+                    'vad_filter': True, 'vad_parameters': {'threshold': 0.7},
+                    'no_speech_threshold': 0.3, 'log_prob_threshold': -0.5,
+                    'compression_ratio_threshold': 1.8}
+
 
 def test_wrong_response_format_is_rejected(runtime):
     with TestClient(provider.app) as client:

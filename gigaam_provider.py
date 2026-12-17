@@ -152,7 +152,7 @@ def _decode_wav(wav_bytes: bytes) -> str:
     return text
 
 
-def _whisper_events(data, language, vad_filter):
+def _whisper_events(data, language, options):
     with _request_lock:
         if state.whisper is None:
             state.whisper = _create_whisper_entry()
@@ -160,9 +160,7 @@ def _whisper_events(data, language, vad_filter):
         entry.acquire()
         with entry.inference() as model:
             entry.touch(active=True)
-            segments, info = model.transcribe(io.BytesIO(data), language=language,
-                                           vad_filter=vad_filter, condition_on_previous_text=False,
-                                           temperature=0.0)
+            segments, info = model.transcribe(io.BytesIO(data), language=language, **options)
             events = [dict(type='transcript.text.delta', delta=seg.text, segment_id=str(i),
                            start=seg.start, end=seg.end) for i, seg in enumerate(segments)]
     events.append(dict(type='transcript.text.done', served_model=WHISPER,
@@ -213,6 +211,14 @@ async def transcriptions(
     language: str | None = Form(None),
     stream: bool = Form(False),
     vad_filter: bool = Form(True),
+    vad_parameters: str | None = Form(None),
+    beam_size: int = Form(5),
+    temperature: float = Form(0.0),
+    condition_on_previous_text: bool = Form(False),
+    initial_prompt: str | None = Form(None),
+    no_speech_threshold: float = Form(0.6),
+    log_prob_threshold: float = Form(-1.0),
+    compression_ratio_threshold: float = Form(2.4),
 ):
     if model not in (MODEL_NAME, WHISPER) or stream != (model == WHISPER):
         raise HTTPException(status_code=400, detail='expected gigaam-v3 or streaming large-v3')
@@ -225,7 +231,19 @@ async def transcriptions(
         raise HTTPException(status_code=400, detail="empty file")
     _validate_wav(data)
     if model == WHISPER:
-        events = await run_in_threadpool(_whisper_events, data, language, vad_filter)
+        try:
+            vad_options = json.loads(vad_parameters) if vad_parameters is not None else None
+            if vad_options is not None and not isinstance(vad_options, dict):
+                raise ValueError('vad_parameters must be an object')
+        except ValueError:
+            raise HTTPException(status_code=400, detail='invalid vad_parameters') from None
+        options = dict(beam_size=beam_size, temperature=temperature, word_timestamps=False,
+                       condition_on_previous_text=condition_on_previous_text, vad_filter=vad_filter, vad_parameters=vad_options,
+                       no_speech_threshold=no_speech_threshold, log_prob_threshold=log_prob_threshold,
+                       compression_ratio_threshold=compression_ratio_threshold)
+        if initial_prompt is not None:
+            options['initial_prompt'] = initial_prompt
+        events = await run_in_threadpool(_whisper_events, data, language, options)
         return StreamingResponse((f'data: {json.dumps(event)}\n\n' for event in events),
                                  media_type='text/event-stream')
     text = await run_in_threadpool(_decode_wav, data)

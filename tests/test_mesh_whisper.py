@@ -38,6 +38,7 @@ class StubStreamAudio:
     language: str | None
     vad_filter: bool
     cache: bool
+    options: dict | None = None
 
 
 class StubHTTPClient:
@@ -172,7 +173,8 @@ def test_split_timestamps_across_prepared_chunks(tmp_path, monkeypatch, stub_com
         assert stream.language == "ru"
         assert stream.cache is False
     assert [(s.start, s.end, s.text) for s in segments] == [
-        (0.0, 19.0, "первый кусок"),
+        (0.0, 7.5, "первый"),
+        (0.0, 19.0, "кусок"),
         (20.0, 32.0, "второй"),
         (40.0, 42.0, "хвост"),
     ]
@@ -207,7 +209,7 @@ def test_unsupported_word_timestamps_are_a_tripwire(tmp_path, stub_compute_clien
     assert StubHTTPClient.sent_streams == []  # nothing was sent to the provider
 
 
-def test_mesh_routing_needs_web_job_and_supported_options(monkeypatch):
+def test_mesh_routing_supported_options(monkeypatch):
     no_env(monkeypatch)
     web_request = {"web_job_key": "job-1"}
     assert main._mesh_whisper_remote("large-v3", web_request) is False  # env absent
@@ -219,10 +221,75 @@ def test_mesh_routing_needs_web_job_and_supported_options(monkeypatch):
     # exact local path serves them instead of silently degrading.
     assert main._mesh_whisper_remote("large-v3", {"web_job_key": "j", "words": True}) is False
     assert main._mesh_whisper_remote("large-v3", {"web_job_key": "j", "diarize": True}) is False
-    # The provider surface (/v1 endpoint requests carry no web job key) never
-    # delegates: no recursion on the provider host.
-    assert main._mesh_whisper_remote("large-v3", {}) is False
+    assert main._mesh_whisper_remote("large-v3", {}) is True
+    assert main._mesh_whisper_remote("large-v3", {"stream": True}) is False
     assert main._mesh_whisper_remote("tiny", web_request) is False
+
+def test_mesh_forwards_decode_options_and_segment_boundaries(tmp_path, stub_compute_client, mesh_env):
+    path = write_wav(tmp_path / 'clip.wav', 2)
+    StubHTTPClient.script.append([
+        {'type': 'transcript.text.delta', 'delta': ' First', 'start': 0.1, 'end': 0.5},
+        {'type': 'transcript.text.delta', 'delta': ' second', 'start': 0.6, 'end': 1.2},
+        done_event(' First second', language='en', language_probability=0.9),
+    ])
+    options = dict(beam_size=3, temperature=0.4, condition_on_previous_text=False,
+                   no_speech_threshold=0.3, log_prob_threshold=-0.5, compression_ratio_threshold=1.8,
+                   vad_parameters={'threshold': 0.7})
+    segments, info = create_remote_whisper_entry().transcribe(path, vad_filter=False, **options)
+    assert [(s.start, s.end, s.text) for s in segments] == [(0.1, 0.5, 'First'), (0.6, 1.2, 'second')]
+    assert (info.language, info.language_probability) == ('en', 0.9)
+    assert StubHTTPClient.sent_streams[0].options == options
+
+@pytest.mark.parametrize('model,job', [('large-v3', None), ('large-v3', ('job', 1)),
+                                      (main.OPENAI_WHISPER_INTERNAL_MODEL, None)])
+def test_worker_mesh_response_matches_local(tmp_path, monkeypatch, stub_compute_client, mesh_env, model, job):
+    from queue import Queue
+    from types import SimpleNamespace
+    from metrics import transcription_response_payload
+    path = write_wav(tmp_path / 'worker.wav', 2)
+    audio = open(path, 'rb').read()
+    monkeypatch.setattr(main, 'OPENAI_DEFAULT_MODEL', 'large-v3')
+    monkeypatch.setattr(main, 'audio_duration_seconds', lambda _: 2)
+    monkeypatch.setattr(main, 'append_metric', lambda _: None)
+    monkeypatch.setattr(main, 'reset_cuda_peak_memory', lambda: None)
+    monkeypatch.setattr(main, 'peak_vram_mb', lambda: 0)
+    monkeypatch.setattr(main, 'torch', SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
+    monkeypatch.setattr(main, 'ensure_vram_for_model', lambda *args: None)
+    monkeypatch.setattr(main, '_select_openai_whisper_model', lambda _: 'large-v3')
+    class Local:
+        def transcribe(self, *args, **kwargs):
+            return iter([ParakeetSegment(start=0.1, end=0.5, text='First'),
+                         ParakeetSegment(start=0.6, end=1.2, text='second')]), ParakeetInfo(language='en', language_probability=0.9)
+    monkeypatch.setattr(main, '_create_model_entry', lambda _: Local())
+    def run(remote):
+        import time
+        if remote:
+            monkeypatch.setenv('WHISPER_COMPUTE_URL', 'http://mesh.example')
+            StubHTTPClient.script.append([
+                {'type': 'transcript.text.delta', 'delta': ' First', 'start': 0.1, 'end': 0.5},
+                {'type': 'transcript.text.delta', 'delta': ' second', 'start': 0.6, 'end': 1.2},
+                done_event(' First second', language='en', language_probability=0.9),
+            ])
+        else:
+            monkeypatch.delenv('WHISPER_COMPUTE_URL', raising=False)
+        requests, responses = Queue(), Queue()
+        requests.put({'request_id': 'test', 'model': model, 'audio_bytes': audio,
+                      'vad_filter': False, 'web_job_key': job})
+        deadline = time.monotonic() + 2
+        main.model_worker(requests, responses, SimpleNamespace(is_set=lambda: time.monotonic() > deadline or any(i.get('final') for i in responses.queue)), {})
+        result = next((i for i in responses.queue if i.get('final')), None)
+        assert result is not None, list(responses.queue)
+        assert 'result' in result, result
+        return transcription_response_payload(result['result'], 'verbose_json')
+    local, remote = run(False), run(True)
+    for key in ('text', 'language', 'segments', 'served_model'):
+        assert remote[key] == local[key]
+    assert StubHTTPClient.sent_streams[-1].options == {
+        'beam_size': 5, 'temperature': 0.0, 'condition_on_previous_text': False,
+        'no_speech_threshold': main.WHISPER_NO_SPEECH_THRESHOLD,
+        'log_prob_threshold': main.WHISPER_LOG_PROB_THRESHOLD,
+        'compression_ratio_threshold': main.WHISPER_COMPRESSION_RATIO_THRESHOLD,
+    }
 
 
 def test_no_local_lease_for_mesh_whisper(stub_compute_client, mesh_env, monkeypatch):
@@ -279,7 +346,7 @@ def test_order_remote_then_local_never_reuses_remote_entry(stub_compute_client, 
 
     assert main._borrow_mesh_model("large-v3", {"web_job_key": "j", "words": True}) is None
     assert main._borrow_mesh_model("large-v3", {"web_job_key": "j", "diarize": True}) is None
-    assert main._borrow_mesh_model("large-v3", {}) is None  # provider surface stays local
+    assert main._borrow_mesh_model("large-v3", {"stream": True}) is None
 
     second = main._borrow_mesh_model("large-v3", {"web_job_key": "job-2"})
     assert isinstance(second, mesh_whisper.RemoteWhisperModel)

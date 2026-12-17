@@ -7,17 +7,13 @@ chunk sent as model large-v3. The raw recording is never sent. Segment
 timestamps are the chunk offset plus the provider event end, so split
 timestamps stay globally true; VAD shapes the chunk plan exactly as locally.
 
-The provider receives language, the VAD flag and cache=false. Beam size,
-temperature and no-speech/log-prob/compression thresholds stay at provider
-defaults; initial_prompt is not accepted by the mesh path. Unsupported by the
+The provider receives language, VAD and decode options, with cache=false. Unsupported by the
 provider SSE: word timestamps and diarization (no word-level events). main.py
 routes requests needing words or diarization to the exact local path instead of
 degrading them; anything else unsupported is accepted, not silently dropped.
 
 Unknown call outcomes raise; there is no replay, no local fallback, and no
-re-entry into the local web decode, so a provider serving with
-WHISPER_COMPUTE_URL set cannot recurse (main.py excludes provider-surface
-requests from mesh routing).
+re-entry into the local web decode; the provider runs a separate app.
 """
 from __future__ import annotations
 
@@ -67,55 +63,56 @@ class RemoteWhisperModel:
     def __init__(self, client):
         self._client = client
 
-    def _decode_chunk_events(self, chunk_path: str, language: str | None, vad_filter: bool) -> tuple[str, float, dict]:
+    def _decode_chunk_events(self, chunk_path: str, language: str | None, vad_filter: bool, options: dict):
         from compute_client import Audio, StreamAudio
 
         with open(chunk_path, "rb") as handle:
             data = handle.read()
         audio = Audio(filename=os.path.basename(chunk_path), data=data, model=MESH_WHISPER_MODEL)
-        deltas: list[tuple[str, float]] = []
+        deltas = []
         done = None
         for event in _collect_events(self._client.transcribe_stream(
-                StreamAudio(audio, language, vad_filter=bool(vad_filter), cache=False))):
+                StreamAudio(audio, language, vad_filter=bool(vad_filter), cache=False, options=options))):
             if done is not None:
                 raise RuntimeError("Unexpected event after transcription completed")
             kind = event.get("type")
             if kind == "transcript.text.delta":
-                deltas.append((str(event.get("delta") or ""), float(event.get("end") or 0.0)))
+                deltas.append((str(event.get("delta") or ""), float(event.get("start") or 0.0), float(event.get("end") or 0.0)))
             elif kind == "transcript.text.done":
                 done = event
             else:
                 raise RuntimeError("Unexpected transcription response")
         if not done or done.get("served_model") != MESH_WHISPER_MODEL:
             raise RuntimeError("Incomplete transcription or wrong model")
-        text = "".join(delta for delta, _ in deltas)
+        text = "".join(delta for delta, _, _ in deltas)
         if text != str(done.get("text") or ""):
             raise RuntimeError("Incomplete transcription or wrong model")
-        end = deltas[-1][1] if deltas else 0.0
-        return text, end, done
+        return deltas, done
 
     def transcribe(self, audio_path: str, *, language: str | None = None,
                    vad_filter: bool = False, vad_parameters: dict | None = None,
-                   word_timestamps: bool = False, **_: Any) -> tuple[Iterable[ParakeetSegment], ParakeetInfo]:
+                   word_timestamps: bool = False, **options: Any) -> tuple[Iterable[ParakeetSegment], ParakeetInfo]:
         if word_timestamps:
             # main.py routes word requests to the exact local path; this is a
             # tripwire against silently dropping word timestamps.
             raise RuntimeError("The mesh provider does not serve word timestamps")
         from gigaam_backend import SAMPLE_RATE, GigaAMChunkPlan
+        if vad_parameters is not None:
+            options['vad_parameters'] = vad_parameters
 
         plan = GigaAMChunkPlan(audio_path, vad_filter=vad_filter, vad_parameters=vad_parameters)
         chunks = iter(enumerate(plan.chunks))
         first = None
         try:
             for index, (chunk_start, chunk_end) in chunks:
-                text, event_end, metadata = self._decode_chunk_events(plan.write_chunk(index), language, vad_filter)
-                if text.strip():
-                    first = (chunk_start, text, event_end, metadata)
+                deltas, metadata = self._decode_chunk_events(plan.write_chunk(index), language, vad_filter, options)
+                if any(text.strip() for text, _, _ in deltas):
+                    first = (chunk_start, deltas, metadata)
                     break
         except BaseException:
             plan.close()
             raise
-        metadata = first[3] if first else {}
+        metadata = first[2] if first else {}
         detected = metadata.get("language")
         detected = detected.strip() if isinstance(detected, str) else ""
         info = ParakeetInfo(language=language or detected or "unknown",
@@ -124,18 +121,17 @@ class RemoteWhisperModel:
         def decode_segments():
             try:
                 if first:
-                    chunk_start, text, event_end, _ = first
-                    yield ParakeetSegment(start=chunk_start / SAMPLE_RATE,
-                                          end=chunk_start / SAMPLE_RATE + event_end, text=text.strip())
+                    chunk_start, deltas, _ = first
+                    for text, start, end in deltas:
+                        if text.strip():
+                            yield ParakeetSegment(start=chunk_start / SAMPLE_RATE + start,
+                                                  end=chunk_start / SAMPLE_RATE + end, text=text.strip())
                 for index, (chunk_start, chunk_end) in chunks:
-                    text, event_end, _ = self._decode_chunk_events(
-                        plan.write_chunk(index), language, vad_filter)
-                    text = text.strip()
-                    if text:
-                        yield ParakeetSegment(
-                            start=chunk_start / SAMPLE_RATE,
-                            end=chunk_start / SAMPLE_RATE + event_end,
-                            text=text)
+                    deltas, _ = self._decode_chunk_events(plan.write_chunk(index), language, vad_filter, options)
+                    for text, start, end in deltas:
+                        if text.strip():
+                            yield ParakeetSegment(start=chunk_start / SAMPLE_RATE + start,
+                                                  end=chunk_start / SAMPLE_RATE + end, text=text.strip())
             finally:
                 plan.close()
 

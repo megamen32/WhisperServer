@@ -736,15 +736,12 @@ def _load_model(model_name: str, device: str, compute_type: str):
 
 
 def _mesh_whisper_remote(model_name: str, request: dict) -> bool:
-    """True when this web job decodes large-v3 through the compute mesh.
+    """Route non-streaming large-v3 without words or diarization to the mesh.
 
-    Only durable web jobs route remotely: the provider surface (/v1 endpoint
-    requests carry no web job key) always decodes locally, so a provider host
-    configured with WHISPER_COMPUTE_URL cannot recurse. Word timestamps and
-    diarization are unsupported by the provider SSE; those requests keep the
-    exact local behavior instead of silently degrading.
+    Streaming stays local until provider events can be passed incrementally.
+    The provider runs a separate app and cannot recurse into this worker.
     """
-    if request.get("web_job_key") is None or request.get("words") or request.get("diarize"):
+    if request.get("words") or request.get("diarize") or request.get("stream"):
         return False
     from mesh_whisper import is_mesh_whisper
     return is_mesh_whisper(model_name)
@@ -1494,7 +1491,8 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
             execution_phase('preparing')
 
             if requested_model_name == OPENAI_WHISPER_INTERNAL_MODEL:
-                model_name = _select_openai_whisper_model(model_cache)
+                model_name = (OPENAI_DEFAULT_MODEL if _mesh_whisper_remote(OPENAI_DEFAULT_MODEL, request)
+                              else _select_openai_whisper_model(model_cache))
                 model_substituted = model_name != OPENAI_DEFAULT_MODEL
                 substitution_reason = "loaded_model_alias" if model_substituted else "default_model"
                 logger.info(
