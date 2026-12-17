@@ -63,7 +63,7 @@ class FakeBroker:
         self.current_device = "unloaded"
         type(self).instances.append(self)
 
-    def acquire(self):
+    def acquire(self, **kwargs):
         if self.model is not None and self.current_device == "cuda":
             return self.model
         type(self).events.append("acquire")
@@ -118,6 +118,22 @@ def test_transcription_returns_stripped_text_and_serializes(runtime):
     assert response.json() == {"text": "привіт світ"}
     assert runtime.model.max_active == 1
     assert runtime.broker.events.count(("touch", True)) == 1
+
+
+def test_expired_mesh_deadline_prevents_inference(runtime, monkeypatch):
+    calls = []
+    class Acquisition:
+        def __init__(self, *args, **kwargs): pass
+        def cancel(self):
+            calls.append('cancel')
+            return SimpleNamespace(status='cancelled')
+    monkeypatch.setattr(provider, 'CancellableAcquisition', Acquisition)
+    with TestClient(provider.app) as client:
+        response = client.post('/v1/audio/transcriptions', headers={'X-Mesh-Deadline-Unix-Ms': '1'},
+                               files={'file': ('clip.wav', make_wav())}, data={'model': 'gigaam-v3'})
+    assert response.status_code == 408
+    assert calls == ['cancel']
+    assert ('touch', True) not in runtime.broker.events
 
 
 def test_decode_wav_is_serialized_under_concurrency(runtime):

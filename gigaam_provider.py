@@ -17,6 +17,7 @@ one call, exactly like one GigaAM chunk.
 """
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -25,9 +26,9 @@ import tempfile
 import time
 import wave
 from contextlib import asynccontextmanager
-from threading import Lock
+from threading import Event, Lock
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
@@ -38,9 +39,13 @@ from runtime_support import LazyImport
 torch = LazyImport("torch")
 GigaAMModel = LazyImport("gigaam_backend", "GigaAMModel")
 try:
-    from cudabroker_client import ManagedModel
+    from cudabroker_client import CancellableAcquisition, ManagedModel
+    from cudabroker_client.lease import AcquisitionOutcome
+    from cudabroker_client.managed import AcquisitionError
 except Exception:
     ManagedModel = None  # type: ignore[assignment]
+    CancellableAcquisition = None
+    AcquisitionError = RuntimeError
 
 logger = logging.getLogger("gigaam_provider")
 
@@ -102,6 +107,102 @@ class _ProviderState:
 
 state = _ProviderState()
 _request_lock = Lock()
+_unresolved_acquisitions = []
+
+
+class RequestCancelled(Exception):
+    pass
+
+
+class _TrackedAcquisition:
+    def __init__(self, acquisition):
+        self.acquisition = acquisition
+        self.outcome = None
+
+    def acquire(self):
+        self.outcome = self.acquisition.acquire()
+        return self.outcome
+
+    def __getattr__(self, name):
+        return getattr(self.acquisition, name)
+
+
+def _retain_if_release_unknown(acquisition, lease):
+    if lease is not None and not acquisition._release_confirmed(lease):
+        _unresolved_acquisitions.append(AcquisitionOutcome('unknown', lease))
+
+
+def _deadline_seconds(headers):
+    value = headers.get('x-mesh-deadline-unix-ms')
+    if value is None:
+        return None
+    if not value.isascii() or not value.isdecimal():
+        raise ValueError('invalid deadline')
+    try:
+        return int(value) / 1000
+    except OverflowError:
+        raise ValueError('invalid deadline') from None
+
+
+async def _watch_request(request, deadline, cancelled, acquisition):
+    while True:
+        if cancelled.is_set() or (deadline is not None and time.time() >= deadline) or await request.is_disconnected():
+            cancelled.set()
+            outcome = await asyncio.to_thread(acquisition.cancel)
+            if outcome is not None and outcome.status == 'unknown':
+                _unresolved_acquisitions.append(outcome)
+            return
+        await asyncio.sleep(0.05)
+
+
+async def _run_request(request, deadline, acquisition, function, *args):
+    cancelled = Event()
+    watcher = asyncio.create_task(_watch_request(request, deadline, cancelled, acquisition))
+    worker = asyncio.create_task(run_in_threadpool(function, *args, cancelled, acquisition))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        cancelled.set()
+        await asyncio.shield(asyncio.to_thread(acquisition.cancel))
+        await asyncio.shield(worker)
+        raise
+    finally:
+        if cancelled.is_set():
+            await asyncio.shield(watcher)
+        else:
+            watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+
+
+def _acquire_for_request(entry, cancelled, acquisition):
+    if cancelled.is_set():
+        raise RequestCancelled()
+    def check_cancelled():
+        if cancelled.is_set():
+            raise RequestCancelled()
+    try:
+        entry.acquire(cancellation=cancelled, acquisition=acquisition, cancel_check=check_cancelled)
+    except RequestCancelled:
+        outcome = getattr(acquisition, 'outcome', None)
+        _retain_if_release_unknown(acquisition, outcome.lease if outcome else None)
+        raise
+    except AcquisitionError as exc:
+        if exc.outcome.status == 'unknown':
+            _unresolved_acquisitions.append(exc.outcome)
+        if cancelled.is_set():
+            raise RequestCancelled() from exc
+        raise
+    except RuntimeError as exc:
+        if not cancelled.is_set():
+            raise
+        outcome = getattr(acquisition, 'outcome', None)
+        _retain_if_release_unknown(acquisition, outcome.lease if outcome else None)
+        raise RequestCancelled() from exc
+    if cancelled.is_set():
+        lease = getattr(entry, 'lease', None)
+        entry.release()
+        _retain_if_release_unknown(acquisition, lease)
+        raise RequestCancelled()
 
 
 def _validate_wav(data: bytes) -> int:
@@ -133,36 +234,52 @@ def _validate_wav(data: bytes) -> int:
     return frames
 
 
-def _decode_wav(wav_bytes: bytes) -> str:
+def _decode_wav(wav_bytes: bytes, cancelled=None, acquisition=None) -> str:
     """One prepared WAV in, one decode out; requests are serialized."""
     started = time.perf_counter()
     with _request_lock:
         entry = state.entry
         # Idempotent while the startup lease is held; re-promotes after a
         # broker-side eviction of an idle lease.
-        entry.acquire()
+        if cancelled is None:
+            entry.acquire()
+        else:
+            _acquire_for_request(entry, cancelled, acquisition)
         with entry.inference() as model:
+            if cancelled is not None and cancelled.is_set():
+                raise RequestCancelled()
             entry.touch(active=True)
             with tempfile.TemporaryDirectory(prefix="gigaam-provider-") as directory:
                 path = os.path.join(directory, "request.wav")
                 with open(path, "wb") as handle:
                     handle.write(wav_bytes)
                 text = str(model._model.transcribe(path) or "").strip()
+                if cancelled is not None and cancelled.is_set():
+                    raise RequestCancelled()
     logger.info("decoded %d bytes in %.0f ms", len(wav_bytes), (time.perf_counter() - started) * 1000)
     return text
 
 
-def _whisper_events(data, language, options):
+def _whisper_events(data, language, options, cancelled=None, acquisition=None):
     with _request_lock:
         if state.whisper is None:
             state.whisper = _create_whisper_entry()
         entry = state.whisper
-        entry.acquire()
+        if cancelled is None:
+            entry.acquire()
+        else:
+            _acquire_for_request(entry, cancelled, acquisition)
         with entry.inference() as model:
+            if cancelled is not None and cancelled.is_set():
+                raise RequestCancelled()
             entry.touch(active=True)
             segments, info = model.transcribe(io.BytesIO(data), language=language, **options)
-            events = [dict(type='transcript.text.delta', delta=seg.text, segment_id=str(i),
-                           start=seg.start, end=seg.end) for i, seg in enumerate(segments)]
+            events = []
+            for i, seg in enumerate(segments):
+                if cancelled is not None and cancelled.is_set():
+                    raise RequestCancelled()
+                events.append(dict(type='transcript.text.delta', delta=seg.text, segment_id=str(i),
+                                   start=seg.start, end=seg.end))
     events.append(dict(type='transcript.text.done', served_model=WHISPER,
                        text=''.join(event['delta'] for event in events),
                        language=info.language, language_probability=info.language_probability))
@@ -205,6 +322,7 @@ async def health():
 
 @app.post("/v1/audio/transcriptions")
 async def transcriptions(
+    request: Request,
     model: str = Form(...),
     file: UploadFile = File(...),
     response_format: str = Form("json"),
@@ -230,6 +348,20 @@ async def transcriptions(
     if not data:
         raise HTTPException(status_code=400, detail="empty file")
     _validate_wav(data)
+    try:
+        deadline = _deadline_seconds(request.headers)
+    except ValueError:
+        raise HTTPException(status_code=400, detail='invalid mesh deadline') from None
+    if CancellableAcquisition is None:
+        raise HTTPException(status_code=503, detail='cancellable broker client unavailable')
+    whisper = model == WHISPER
+    acquisition = _TrackedAcquisition(CancellableAcquisition(
+        'mesh-whisper-large-v3' if whisper else BROKER_MODEL_ID,
+        vram_mb=5200 if whisper else VRAM_MB,
+        gpu_priority=MODEL_PRIORITY[WHISPER] if whisper else MODEL_PRIORITY.get(MODEL_NAME, 0),
+        cpu_capable=not whisper, ttl_seconds=120 if whisper else TTL_SECONDS,
+        client_id=CLIENT_ID,
+    ))
     if model == WHISPER:
         try:
             vad_options = json.loads(vad_parameters) if vad_parameters is not None else None
@@ -246,8 +378,14 @@ async def transcriptions(
                        compression_ratio_threshold=compression_ratio_threshold)
         if initial_prompt is not None:
             options['initial_prompt'] = initial_prompt
-        events = await run_in_threadpool(_whisper_events, data, language, options)
+        try:
+            events = await _run_request(request, deadline, acquisition, _whisper_events, data, language, options)
+        except RequestCancelled:
+            raise HTTPException(status_code=408, detail='request cancelled') from None
         return StreamingResponse((f'data: {json.dumps(event)}\n\n' for event in events),
                                  media_type='text/event-stream')
-    text = await run_in_threadpool(_decode_wav, data)
+    try:
+        text = await _run_request(request, deadline, acquisition, _decode_wav, data)
+    except RequestCancelled:
+        raise HTTPException(status_code=408, detail='request cancelled') from None
     return {"text": text}

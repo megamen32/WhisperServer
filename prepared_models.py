@@ -63,7 +63,7 @@ def cpu_prepared_managed_model(managed_type, *, prepare, promote, discard, **opt
                 discard(model)
                 raise
 
-        def acquire(self, *, cancel_check=None, phase_hook=None):
+        def acquire(self, *, cancel_check=None, phase_hook=None, cancellation=None, acquisition=None):
             # Hooks are per call: a cached entry must never retain another
             # request's cancellation or execution identity.
             with self._preparation_lock, getattr(self, "_lock", self._preparation_lock):
@@ -80,7 +80,8 @@ def cpu_prepared_managed_model(managed_type, *, prepare, promote, discard, **opt
                             cancel_check()
                     if phase_hook is not None:
                         phase_hook("waiting_gpu")
-                    result = super().acquire()
+                    result = (super().acquire() if cancellation is None else
+                              super().acquire(cancellation=cancellation, acquisition=acquisition))
                     if cancel_check is not None:
                         cancel_check()
                     return result
