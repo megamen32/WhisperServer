@@ -1133,7 +1133,7 @@ nvtx = [
 [[package]]
 name = "cudabroker"
 version = "0.2.2"
-source = { git = "https://github.com/megamen32/cudabroker.git?rev=502d561f1e44853a547b6c7bf0c4af95cff267d2#502d561f1e44853a547b6c7bf0c4af95cff267d2" }
+source = { git = "https://github.com/megamen32/cudabroker.git?rev=4b5bed94572b7cf1a10f7b673cb71f1027dbc5dd#4b5bed94572b7cf1a10f7b673cb71f1027dbc5dd" }
 dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
@@ -7713,7 +7713,7 @@ requires-dist = [
     { name = "aiogram", specifier = ">=3,<4" },
     { name = "aiohttp" },
     { name = "aiohttp-socks" },
-    { name = "cudabroker", marker = "extra == 'diarization'", git = "https://github.com/megamen32/cudabroker.git?rev=502d561f1e44853a547b6c7bf0c4af95cff267d2" },
+    { name = "cudabroker", marker = "extra == 'diarization'", git = "https://github.com/megamen32/cudabroker.git?rev=4b5bed94572b7cf1a10f7b673cb71f1027dbc5dd" },
     { name = "diskcache", specifier = "~=5.6.3" },
     { name = "fastapi", specifier = "~=0.115.12" },
     { name = "faster-whisper" },
