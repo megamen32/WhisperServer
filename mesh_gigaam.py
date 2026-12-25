@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 MESH_MODEL = "gigaam-v3"
 MESH_INPUT_LIMIT_BYTES = 1024 * 1024
 MESH_RESPONSE_LIMIT_BYTES = 1024 * 1024
-MESH_TIMEOUT_SECONDS = 115.0
+MESH_TIMEOUT_SECONDS = 300.0  # a cold model load on a busy disk can take over 115 s
 
 
 def _run_coroutine(coroutine):

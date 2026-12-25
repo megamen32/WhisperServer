@@ -29,7 +29,7 @@ from transcription_types import ParakeetInfo, ParakeetSegment, ParakeetWord
 MESH_WHISPER_MODEL = "large-v3"
 MESH_INPUT_LIMIT_BYTES = 1024 * 1024
 MESH_RESPONSE_LIMIT_BYTES = 1024 * 1024
-MESH_TIMEOUT_SECONDS = 115.0
+MESH_TIMEOUT_SECONDS = 300.0  # a cold model load on a busy disk can take over 115 s
 
 
 def is_mesh_whisper(model_name: str) -> bool:

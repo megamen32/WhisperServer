@@ -415,7 +415,7 @@ def test_entry_binds_installed_client_with_mesh_limits(stub_compute_client, mesh
     assert isinstance(options, StubHTTPOptions)
     assert options.base_url == "http://mesh.example"
     assert options.api_key == "mesh-token"
-    assert options.timeout_seconds == mesh_whisper.MESH_TIMEOUT_SECONDS == 115.0
+    assert options.timeout_seconds == mesh_whisper.MESH_TIMEOUT_SECONDS == 300.0
     assert options.max_input_bytes == mesh_whisper.MESH_INPUT_LIMIT_BYTES == 1024 * 1024
     assert options.max_response_bytes == mesh_whisper.MESH_RESPONSE_LIMIT_BYTES == 1024 * 1024
     assert getattr(entry, "supports_audio_chunks", False) is False  # web preview stays off the mesh
