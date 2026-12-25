@@ -111,3 +111,59 @@ def test_mesh_provider_launch_only_in_worker_mode(monkeypatch):
     args, env = calls[0]
     assert args[-4:] == ['--host', '0.0.0.0', '--port', '9000']
     assert env['CUDABROKER_REQUIRED'] == '1'
+
+
+def test_runtime_git_pin_is_verified_even_when_package_version_matches(tmp_path, monkeypatch):
+    import json
+    commit = "8f5a885c19bc2747c2e2eba258fae1c0123e800b"
+    lock = tmp_path / "uv.lock"
+    lock.write_text('[[package]]\nname = "cudabroker"\nversion = "0.2.2"\n'
+                    f'source = {{ git = "https://github.com/megamen32/cudabroker.git?rev={commit}#{commit}" }}\n')
+    good = {"url": "https://github.com/megamen32/cudabroker.git",
+            "vcs_info": {"vcs": "git", "commit_id": commit, "requested_revision": commit}}
+    class Dist:
+        def read_text(self, name):
+            assert name == "direct_url.json"
+            return json.dumps(good)
+    monkeypatch.setattr(runtime.metadata, "distribution", lambda name: Dist())
+    assert runtime.verified_broker_revision(tmp_path) == commit
+    good["vcs_info"]["commit_id"] = "a" * 40
+    with pytest.raises(RuntimeError, match="commit"):
+        runtime.verified_broker_revision(tmp_path)
+
+
+def test_runtime_broker_git_receipt_cannot_be_missing(tmp_path, monkeypatch):
+    commit = "8f5a885c19bc2747c2e2eba258fae1c0123e800b"
+    (tmp_path / "uv.lock").write_text(
+        f'[[package]]\nname = "cudabroker"\nversion = "0.2.2"\nsource = {{ git = "https://github.com/megamen32/cudabroker.git?rev={commit}#{commit}" }}\n')
+    monkeypatch.setattr(runtime.metadata, "distribution", lambda name: SimpleNamespace(read_text=lambda name: None))
+    with pytest.raises(RuntimeError, match="provenance"):
+        runtime.verified_broker_revision(tmp_path)
+
+
+def test_runtime_actual_repo_pin_matches_lock_and_verified_metadata(monkeypatch):
+    """Exercise the real candidate manifest/lock, not a fixture lock file."""
+    import json
+    import re
+
+    root = Path(__file__).parents[1]
+    project = (root / "pyproject.toml").read_text()
+    pins = re.findall(r'cudabroker @ git\+' + re.escape(runtime.BROKER_REPO)
+                      + r'@([0-9a-f]{40})"', project)
+    assert len(pins) == 1
+    commit = pins[0]
+    lock = (root / "uv.lock").read_text()
+    assert f'{runtime.BROKER_REPO}?rev={commit}#{commit}' in lock
+    assert f'git = "{runtime.BROKER_REPO}?rev={commit}"' in lock
+    receipt = {"url": runtime.BROKER_REPO,
+               "vcs_info": {"vcs": "git", "commit_id": commit, "requested_revision": commit}}
+    monkeypatch.setattr(runtime.metadata, "distribution", lambda name:
+                        SimpleNamespace(read_text=lambda key: json.dumps(receipt)))
+    assert runtime.verified_broker_revision(root) == commit
+    # Same package semver, but either pre-merge branch is not the combined build.
+    for old in ("8f5a885c19bc2747c2e2eba258fae1c0123e800b",
+                "5e940090d1137584e2874c528940a2078d16112e"):
+        assert commit != old
+        receipt["vcs_info"]["commit_id"] = old
+        with pytest.raises(RuntimeError, match="commit"):
+            runtime.verified_broker_revision(root)

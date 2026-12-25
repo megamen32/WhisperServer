@@ -73,6 +73,30 @@ def source_revision(root):
     return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
 
 
+BROKER_REPO = "https://github.com/megamen32/cudabroker.git"
+
+
+def verified_broker_revision(root):
+    """Version 0.2.2 is shared by several commits; verify installed VCS provenance."""
+    lock = (Path(root) / "uv.lock").read_text()
+    pins = re.findall(r'^source = \{ git = "' + re.escape(BROKER_REPO)
+                      + r'\?rev=([0-9a-f]{40})#([0-9a-f]{40})" \}$', lock, re.MULTILINE)
+    if len(pins) != 1 or pins[0][0] != pins[0][1]:
+        raise RuntimeError("CudaBroker lock must specify one exact Git commit")
+    commit = pins[0][0]
+    try:
+        raw = metadata.distribution("cudabroker").read_text("direct_url.json")
+        provenance = json.loads(raw) if raw else None
+    except (metadata.PackageNotFoundError, ValueError):
+        provenance = None
+    if not isinstance(provenance, dict) or provenance.get("url") != BROKER_REPO:
+        raise RuntimeError("CudaBroker installed VCS provenance is missing or unexpected")
+    vcs = provenance.get("vcs_info")
+    if not isinstance(vcs, dict) or vcs.get("vcs") != "git" or vcs.get("commit_id") != commit:
+        raise RuntimeError("CudaBroker installed commit differs from lock")
+    return commit
+
+
 def inventory(root):
     root = Path(root).resolve()
     packages, native = installed()
@@ -83,6 +107,8 @@ def inventory(root):
         "lock_sha256": digest(root / "uv.lock"),
         "packages": packages,
     }
+    if "cudabroker" in packages:
+        value["cudabroker_commit"] = verified_broker_revision(root)
     return value, native
 
 
@@ -119,6 +145,8 @@ def checked_environment(root):
     for key in ("schema", "python", "source_revision", "lock_sha256", "packages"):
         if expected.get(key) != actual[key]:
             raise RuntimeError(f"Runtime changed after validation: {key}")
+    if expected.get("cudabroker_commit") != actual.get("cudabroker_commit"):
+        raise RuntimeError("Runtime changed after validation: cudabroker_commit")
     # Startup stays light. The full hashes were verified before activation.
     if set(expected.get("native", {})) != set(native):
         raise RuntimeError("Native library inventory changed after validation")
@@ -164,7 +192,7 @@ def main():
                     app, host, port = "main:app", args.host, args.port
                 os.execve(sys.executable, [sys.executable, "-m", "uvicorn", app,
                                           "--host", host, "--port", str(port)], env)
-        print(json.dumps({key: value[key] for key in ("source_revision", "lock_sha256", "runtime_id", "library_dirs") if key in value}, indent=2))
+        print(json.dumps({key: value[key] for key in ("source_revision", "lock_sha256", "runtime_id", "library_dirs", "cudabroker_commit") if key in value}, indent=2))
     except (RuntimeError, OSError, ValueError) as exc:
         print(f"Whisper runtime: {exc}", file=sys.stderr)
         return 1
