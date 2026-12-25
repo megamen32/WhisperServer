@@ -268,3 +268,22 @@ def test_create_model_entry_untouched_without_env(stub_compute_client, monkeypat
     monkeypatch.setattr(main, "torch", FakeTorch)
     monkeypatch.setattr(main, "GigaAMModel", FakeGigaAM)
     assert main._create_model_entry("gigaam-v3") is marker
+
+
+def test_gigaam_specific_mesh_does_not_change_other_models(monkeypatch, stub_compute_client, mesh_env):
+    from mesh_whisper import is_mesh_whisper
+    monkeypatch.setenv("WHISPER_GIGAAM_MESH_URL", "https://new-gateway.invalid")
+    monkeypatch.setenv("WHISPER_GIGAAM_MESH_TOKEN", "specific-token")
+    assert mesh_gigaam.is_mesh_decode("gigaam-v3")
+    assert not mesh_gigaam.is_mesh_decode("large-v3")
+    assert is_mesh_whisper("large-v3")
+    create_remote_model_entry()
+    assert StubHTTPClient.created[0].options.base_url == "https://new-gateway.invalid"
+    assert StubHTTPClient.created[0].options.api_key == "specific-token"
+
+
+def test_gigaam_specific_url_does_not_leak_legacy_token(monkeypatch, mesh_env):
+    monkeypatch.setenv("WHISPER_GIGAAM_MESH_URL", "https://new-gateway.invalid")
+    monkeypatch.delenv("WHISPER_GIGAAM_MESH_TOKEN", raising=False)
+    with pytest.raises(RuntimeError, match="WHISPER_GIGAAM_MESH_TOKEN"):
+        create_remote_model_entry()

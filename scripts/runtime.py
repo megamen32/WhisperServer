@@ -136,7 +136,7 @@ def checked_environment(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("inspect", "seal", "check", "run", "provider"))
+    parser.add_argument("command", choices=("inspect", "seal", "check", "run", "provider", "mesh-provider"))
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=7653)
@@ -149,9 +149,19 @@ def main():
             value = seal(args.root)
         else:
             env, value = checked_environment(args.root)
-            if args.command in ("run", "provider"):
+            if args.command in ("run", "provider", "mesh-provider"):
                 os.chdir(args.root)
-                app, host, port = ("gigaam_provider:app", "127.0.0.1", int(env.get("WHISPER_PROVIDER_PORT", "17654"))) if args.command == "provider" else ("main:app", args.host, args.port)
+                if args.command == "mesh-provider":
+                    # Dedicated private container. MeshCore publishes its port
+                    # only on the host loopback; never use this mode on a public listener.
+                    if env.get("WHISPER_MESH_GIGAAM_WORKER") != "1":
+                        raise RuntimeError("mesh-provider requires WHISPER_MESH_GIGAAM_WORKER=1")
+                    env["CUDABROKER_REQUIRED"] = "1"
+                    app, host, port = "gigaam_provider:app", args.host, args.port
+                elif args.command == "provider":
+                    app, host, port = "gigaam_provider:app", "127.0.0.1", int(env.get("WHISPER_PROVIDER_PORT", "17654"))
+                else:
+                    app, host, port = "main:app", args.host, args.port
                 os.execve(sys.executable, [sys.executable, "-m", "uvicorn", app,
                                           "--host", host, "--port", str(port)], env)
         print(json.dumps({key: value[key] for key in ("source_revision", "lock_sha256", "runtime_id", "library_dirs") if key in value}, indent=2))

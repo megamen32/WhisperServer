@@ -95,3 +95,19 @@ def test_provider_port_override(monkeypatch, configured, expected):
     monkeypatch.setattr(runtime.os, 'execve', lambda executable, args, env: calls.append(args))
     assert runtime.main() == 0
     assert calls[0][-4:] == ['--host', '127.0.0.1', '--port', expected]
+
+
+def test_mesh_provider_launch_only_in_worker_mode(monkeypatch):
+    monkeypatch.setattr(runtime.sys, 'argv', ['runtime.py', 'mesh-provider', '--port', '9000'])
+    monkeypatch.setattr(runtime, 'checked_environment', lambda root: (dict(runtime.os.environ), {}))
+    monkeypatch.setattr(runtime.os, 'chdir', lambda root: None)
+    calls = []
+    monkeypatch.setattr(runtime.os, 'execve', lambda executable, args, env: calls.append((args, env)))
+    monkeypatch.delenv('WHISPER_MESH_GIGAAM_WORKER', raising=False)
+    assert runtime.main() == 1
+    assert calls == []
+    monkeypatch.setenv('WHISPER_MESH_GIGAAM_WORKER', '1')
+    assert runtime.main() == 0
+    args, env = calls[0]
+    assert args[-4:] == ['--host', '0.0.0.0', '--port', '9000']
+    assert env['CUDABROKER_REQUIRED'] == '1'

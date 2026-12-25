@@ -126,12 +126,14 @@ async def _run_byok(config, system, prompt):
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+from mesh_gigaam import is_mesh_decode
+
 CPU_FALLBACK_MODEL = os.getenv("CPU_FALLBACK_MODEL", "small")
 if CPU_FALLBACK_MODEL not in WHISPER_MODEL_IDS:
     logger.warning("Unknown CPU_FALLBACK_MODEL=%s; falling back to small", CPU_FALLBACK_MODEL)
     CPU_FALLBACK_MODEL = "small"
 DEFAULT_MODEL = os.getenv("MODEL") or (
-    "gigaam-v3" if cuda_device_visible() else CPU_FALLBACK_MODEL
+    "gigaam-v3" if is_mesh_decode("gigaam-v3") or cuda_device_visible() else CPU_FALLBACK_MODEL
 )
 METRICS_JSONL_PATH = os.getenv("WHISPER_METRICS_JSONL", "whisper_metrics.jsonl")
 configure_metrics(METRICS_JSONL_PATH)
@@ -715,6 +717,8 @@ def transcription_cache_key(prefix: str, model: str, language: str, audio_hash: 
 
 def _select_openai_whisper_model(model_cache: dict) -> str:
     """Reuse the strongest loaded Whisper model, or load Large V3 by default."""
+    if is_mesh_decode(OPENAI_DEFAULT_MODEL):
+        return OPENAI_DEFAULT_MODEL
     loaded_models = [model_id for model_id in model_cache if model_id in WHISPER_MODEL_IDS]
     if loaded_models:
         return max(loaded_models, key=MODEL_PRIORITY.get)

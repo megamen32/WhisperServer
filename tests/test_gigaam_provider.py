@@ -267,15 +267,17 @@ def test_broker_reservation_matches_main(runtime):
     assert kwargs["model_id"] == "whisper-gigaam-v3"
     assert kwargs["client_id"] == "gigaam-provider"
     assert kwargs["vram_mb"] == 2000
-    assert kwargs["ttl_seconds"] == 900.0
+    assert kwargs["ttl_seconds"] == 120.0
     assert kwargs["cpu_capable"] is True
     assert kwargs["gpu_priority"] == 10
 
 
 def test_lease_is_released_on_shutdown(runtime):
-    with TestClient(provider.app):
-        assert runtime.broker.events == ["acquire"]
-    assert runtime.broker.events == ["acquire", "release"]
+    with TestClient(provider.app) as client:
+        assert runtime.broker.events == []
+        assert post(client).status_code == 200
+        assert runtime.broker.events == ["acquire", ("touch", True)]
+    assert runtime.broker.events == ["acquire", ("touch", True), "release"]
     assert runtime.broker.instances[0].model is None
     assert runtime.broker.instances[0].current_device == "unloaded"
 
@@ -293,3 +295,61 @@ def test_startup_refuses_without_cuda(runtime, monkeypatch):
     with pytest.raises(RuntimeError, match="CUDA is required"):
         with TestClient(provider.app):
             pass
+
+
+def test_mesh_worker_route_is_disabled_by_default(runtime, monkeypatch):
+    monkeypatch.delenv("WHISPER_MESH_GIGAAM_WORKER", raising=False)
+    with TestClient(provider.app) as client:
+        assert client.post("/mesh/gigaam", json={}).status_code == 404
+        assert runtime.broker.events == []
+
+
+def test_mesh_worker_accepts_one_prepared_chunk(runtime, monkeypatch):
+    import base64
+    monkeypatch.setenv("WHISPER_MESH_GIGAAM_WORKER", "1")
+    with TestClient(provider.app) as client:
+        assert runtime.broker.events == []
+        response = client.post("/mesh/gigaam", json={
+            "model":"gigaam-v3", "audio_base64":base64.b64encode(make_wav()).decode()
+        })
+        assert response.status_code == 200
+        assert response.json() == {"text": "привіт світ"}
+
+
+def test_mesh_worker_rejects_wrong_model_bad_payload_and_oversize(runtime, monkeypatch):
+    import base64
+    monkeypatch.setenv("WHISPER_MESH_GIGAAM_WORKER", "1")
+    good = base64.b64encode(make_wav()).decode()
+    with TestClient(provider.app) as client:
+        for payload in [
+            {"model":"large-v3","audio_base64":good},
+            {"model":"gigaam-v3","audio_base64":"bad!"},
+            {"model":"gigaam-v3","audio_base64":good,"extra":True},
+            {"model":"gigaam-v3","audio_base64":base64.b64encode(b"not WAV").decode()},
+        ]:
+            assert client.post("/mesh/gigaam", json=payload).status_code == 400
+        assert client.post("/mesh/gigaam", json={
+            "model":"gigaam-v3","audio_base64":base64.b64encode(b"x"*(provider.MAX_UPLOAD_BYTES+1)).decode()
+        }).status_code == 413
+        assert runtime.broker.events == []
+
+
+def test_idle_gigaam_releases_then_reacquires(runtime, monkeypatch):
+    with TestClient(provider.app) as client:
+        assert post(client).status_code == 200
+        assert runtime.broker.events.count("acquire") == 1
+        monkeypatch.setattr(provider.state, "gigaam_last_used", provider.time.monotonic() - provider.TTL_SECONDS - 1)
+        provider._release_idle_gigaam()
+        assert runtime.broker.events.count("release") == 1
+        assert runtime.broker.instances[0].model is None
+        assert post(client).status_code == 200
+        assert runtime.broker.events.count("acquire") == 2
+
+
+def test_mesh_worker_forbids_cpu_fallback_and_legacy_multipart(runtime, monkeypatch):
+    monkeypatch.setenv("WHISPER_MESH_GIGAAM_WORKER", "1")
+    with TestClient(provider.app) as client:
+        assert runtime.broker.instances[0].kwargs["cpu_capable"] is False
+        assert runtime.broker.instances[0].kwargs["cpu_fallback"] is None
+        assert post(client).status_code == 404
+        assert runtime.broker.events == []
