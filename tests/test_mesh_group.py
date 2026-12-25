@@ -1,3 +1,4 @@
+import re
 import sys
 import types
 
@@ -26,4 +27,9 @@ def test_whisper_chunk_placement_group(monkeypatch, tmp_path, group):
         model.placement_group = group
     for _ in range(2):
         list(model._chunk_events(str(chunk), None, False, {}))
-    assert captured == ([{'placement_group': group}] if group else [{}]) * 2
+    groups = [kwargs['placement_group'] for kwargs in captured]
+    if group is not None:
+        assert groups == [group] * 2
+    else:  # each request lets the gateway pick a GPU node again
+        assert len(set(groups)) == 2
+        assert all(re.fullmatch('[0-9a-f]{32}', value) for value in groups)

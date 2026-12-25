@@ -23,6 +23,7 @@ import threading
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterable
+from uuid import uuid4
 
 from transcription_types import ParakeetInfo, ParakeetSegment, ParakeetWord
 
@@ -119,10 +120,11 @@ class RemoteWhisperModel:
         audio = Audio(filename=os.path.basename(chunk_path), data=data, model=MESH_WHISPER_MODEL)
         text = ''
         done = None
-        group = getattr(self, 'placement_group', None)
+        # Without a group the gateway always uses its first GPU node.
+        group = getattr(self, 'placement_group', None) or uuid4().hex
         stream = self._client.transcribe_stream(
             StreamAudio(audio, language, vad_filter=bool(vad_filter), cache=False, options=options,
-                        **({'placement_group': group} if group is not None else {})))
+                        placement_group=group))
         events = _stream_events(stream, check_cancel) if check_cancel is not None else _collect_events(stream)
         try:
             for event in events:
