@@ -27,7 +27,7 @@ dependencies = [
 [project.optional-dependencies]
 diarization = [
     "pyannote.audio>=4.0,<5",
-    "cudabroker @ git+https://github.com/megamen32/cudabroker.git@19061bd11858b7d67157806d996e23ca137d3383",
+    "cudabroker @ git+https://github.com/megamen32/cudabroker.git@8f5a885c19bc2747c2e2eba258fae1c0123e800b",
 ]
 dev = [
     "pytest>=7.0",
