@@ -43,6 +43,7 @@ class StubStreamAudio:
     vad_filter: bool
     cache: bool
     options: dict | None = None
+    placement_group: str | None = None
 
 
 class StubHTTPClient:
