@@ -7,11 +7,16 @@ configured, the original `WHISPER_COMPUTE_URL` and
 continue using their existing routing. The web default is GigaAM when the
 remote route is configured, even without a visible local GPU.
 
-Build and seal the exact committed WhisperServer runtime with its existing
-locked GPU dependencies and model revision. Configure the worker image's
-entrypoint as its sealed Python interpreter running
-`scripts/runtime.py mesh-provider --port 9000`. The legacy `provider`
-command remains loopback-only and supports its original multipart routes.
+Build and seal the exact committed WhisperServer runtime via the existing
+ServersAdministartion `ops/k3s-edge/whisper/build.sh <integrated-main-sha>`
+release pipeline. It archives the published revision together with Compute
+Client `5fa1ccadeaacfcd0e9dd847663da8a2f1943afef` and BYOK, verifies the
+sealed GPU base, then builds `local/whisper:<sha>` on 88. The image already
+has the entrypoint `python scripts/runtime.py`; its Mesh job command arguments
+are `mesh-provider --port 9000`. Reuse only verified images and compatible
+host caches; the current build script targets 88, not the whole worker roster.
+The legacy `provider` command remains loopback-only and supports its original
+multipart routes.
 
 Example **operator-side** MeshCore host job configuration (requires an
 already authorized, compatible GPU worker and existing private broker
@@ -25,7 +30,7 @@ ram_mb = 4096
 concurrency = 1
 idle_unload_s = 120
 startup_s = 300
-invoke = { kind = "http", port = 9000, path = "/mesh/gigaam", health_path = "/health" }
+invoke = { kind = "http", port = 9000, path = "/mesh/gigaam", health_path = "/health", args = ["mesh-provider", "--port", "9000"] }
 env = { WHISPER_MESH_GIGAAM_WORKER = "1", CUDABROKER_REQUIRED = "1", CUDABROKER_URL = "<existing-private-broker-url>", GIGAAM_PROVIDER_TTL_SECONDS = "120" }
 ```
 
