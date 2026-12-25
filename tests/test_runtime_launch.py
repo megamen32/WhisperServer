@@ -139,3 +139,31 @@ def test_runtime_broker_git_receipt_cannot_be_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime.metadata, "distribution", lambda name: SimpleNamespace(read_text=lambda name: None))
     with pytest.raises(RuntimeError, match="provenance"):
         runtime.verified_broker_revision(tmp_path)
+
+
+def test_runtime_actual_repo_pin_matches_lock_and_verified_metadata(monkeypatch):
+    """Exercise the real candidate manifest/lock, not a fixture lock file."""
+    import json
+    import re
+
+    root = Path(__file__).parents[1]
+    project = (root / "pyproject.toml").read_text()
+    pins = re.findall(r'cudabroker @ git\+' + re.escape(runtime.BROKER_REPO)
+                      + r'@([0-9a-f]{40})"', project)
+    assert len(pins) == 1
+    commit = pins[0]
+    lock = (root / "uv.lock").read_text()
+    assert f'{runtime.BROKER_REPO}?rev={commit}#{commit}' in lock
+    assert f'git = "{runtime.BROKER_REPO}?rev={commit}"' in lock
+    receipt = {"url": runtime.BROKER_REPO,
+               "vcs_info": {"vcs": "git", "commit_id": commit, "requested_revision": commit}}
+    monkeypatch.setattr(runtime.metadata, "distribution", lambda name:
+                        SimpleNamespace(read_text=lambda key: json.dumps(receipt)))
+    assert runtime.verified_broker_revision(root) == commit
+    # Same package semver, but either pre-merge branch is not the combined build.
+    for old in ("8f5a885c19bc2747c2e2eba258fae1c0123e800b",
+                "5e940090d1137584e2874c528940a2078d16112e"):
+        assert commit != old
+        receipt["vcs_info"]["commit_id"] = old
+        with pytest.raises(RuntimeError, match="commit"):
+            runtime.verified_broker_revision(root)

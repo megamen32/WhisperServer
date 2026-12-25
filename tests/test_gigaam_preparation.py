@@ -56,6 +56,9 @@ def prepared_runtime(monkeypatch):
             assert clock[0] - granted < 20, "GPU lease expired during cold GigaAM preparation"
             return self.model
 
+        def touch(self, active=True):
+            return "active"
+
         def release(self):
             events.append(("release", None))
             self.model = None
