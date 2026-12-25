@@ -26,5 +26,14 @@ def test_explicit_whisper_does_not_become_gigaam(monkeypatch):
     """
     monkeypatch.setattr(main, 'DEFAULT_MODEL', 'gigaam-v3')
     monkeypatch.setattr(main, 'OPENAI_DEFAULT_MODEL', 'large-v3')
-    monkeypatch.setattr(main.torch.cuda, 'is_available', lambda: True)
+    from types import SimpleNamespace
+    monkeypatch.setattr(main, 'torch', SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True)))
     assert main._select_openai_whisper_model({'gigaam-v3': object()}) == 'large-v3'
+
+
+def test_mesh_gigaam_default_ignores_cached_whisper_and_cuda(monkeypatch):
+    monkeypatch.setenv("WHISPER_GIGAAM_MESH_URL", "https://mesh.invalid")
+    monkeypatch.setattr(main, "OPENAI_DEFAULT_MODEL", "gigaam-v3")
+    # Neither CUDA nor a previously cached local model should choose the default.
+    monkeypatch.setattr(main, "torch", None)
+    assert main._select_openai_whisper_model({"large-v3":object()}) == "gigaam-v3"

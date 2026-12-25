@@ -53,17 +53,24 @@ class ComputeTranscribe:
 
 def is_mesh_decode(model_name: str) -> bool:
     """True when this model decodes through the mesh; reads env only, never torch."""
-    return model_name == MESH_MODEL and bool(os.getenv("WHISPER_COMPUTE_URL"))
+    return model_name == MESH_MODEL and bool(_mesh_settings()[0])
+
+
+def _mesh_settings():
+    # GigaAM can use the scheduler while explicit large-v3/diarization keep
+    # their existing provider. Never send the legacy key to a different URL.
+    if os.getenv("WHISPER_GIGAAM_MESH_URL"):
+        return os.getenv("WHISPER_GIGAAM_MESH_URL"), os.getenv("WHISPER_GIGAAM_MESH_TOKEN"), "WHISPER_GIGAAM_MESH_TOKEN"
+    return os.getenv("WHISPER_COMPUTE_URL"), os.getenv("WHISPER_COMPUTE_TOKEN"), "WHISPER_COMPUTE_TOKEN"
 
 
 def create_remote_model_entry():
     """Remote-backed GigaAMModel entry, or None when WHISPER_COMPUTE_URL is unset."""
-    base_url = os.getenv("WHISPER_COMPUTE_URL")
+    base_url, api_key, token_env = _mesh_settings()
     if not base_url:
         return None
-    api_key = os.getenv("WHISPER_COMPUTE_TOKEN")
     if not api_key:
-        raise RuntimeError("WHISPER_COMPUTE_URL is set but WHISPER_COMPUTE_TOKEN is missing")
+        raise RuntimeError(f"GigaAM mesh URL is set but {token_env} is missing")
     from compute_client import HTTPOptions, HTTPClient
     from gigaam_backend import GigaAMModel
 

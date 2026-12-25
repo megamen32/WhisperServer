@@ -9,8 +9,8 @@ Run without the web .env:
 
 The GPU is mandatory: weights are only ever loaded through a cudabroker lease
 (the same reservation and TTL as the main whisper service, under a distinct
-client_id). One request decodes at a time; the model context is acquired at
-startup and released on shutdown, and each request re-asserts the lease so a
+client_id). One request decodes at a time; startup does not acquire a model.
+The first request acquires the lease, released on idle timeout/shutdown; each request re-asserts the lease so a
 broker-side eviction recovers transparently. No VAD, no rechunking, no
 retries: the prepared mono 16 kHz s16le WAV (<= 20 s, <= 1 MiB) is decoded in
 one call, exactly like one GigaAM chunk.
@@ -18,6 +18,8 @@ one call, exactly like one GigaAM chunk.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import io
 import json
 import logging
@@ -60,12 +62,18 @@ COMMUNITY = 'whisper-community-1'
 SAMPLE_RATE = 16000
 MAX_SECONDS = 20.0
 MAX_UPLOAD_BYTES = 1024 * 1024
+MAX_BASE64_BYTES = 4 * ((MAX_UPLOAD_BYTES + 2) // 3)
+MAX_MESH_JSON_BYTES = MAX_BASE64_BYTES + 4096
 
 # Service env names (reported to the integrator):
 CLIENT_ID = os.getenv("GIGAAM_PROVIDER_CLIENT_ID", "gigaam-provider")
 BROKER_MODEL_ID = os.getenv("GIGAAM_PROVIDER_BROKER_MODEL_ID", "whisper-gigaam-v3")
-TTL_SECONDS = float(os.getenv("GIGAAM_PROVIDER_TTL_SECONDS", "900"))
+TTL_SECONDS = float(os.getenv("GIGAAM_PROVIDER_TTL_SECONDS", "120"))
 VRAM_MB = int(os.getenv("GIGAAM_PROVIDER_VRAM_MB", "2000"))
+
+
+def _mesh_worker_enabled():
+    return os.getenv("WHISPER_MESH_GIGAAM_WORKER") == "1"
 
 
 def _create_entry():
@@ -85,9 +93,9 @@ def _create_entry():
         model_id=BROKER_MODEL_ID,
         vram_mb=VRAM_MB,
         gpu_priority=MODEL_PRIORITY.get(MODEL_NAME, 0),
-        cpu_capable=True,
+        cpu_capable=not _mesh_worker_enabled(),
         ttl_seconds=TTL_SECONDS,
-        cpu_fallback=lambda: GigaAMModel.from_pretrained("cpu"),
+        cpu_fallback=None if _mesh_worker_enabled() else lambda: GigaAMModel.from_pretrained("cpu"),
         client_id=CLIENT_ID,
     )
 
@@ -109,6 +117,7 @@ class _ProviderState:
         self.entry = None
         self.whisper = None
         self.ready = False
+        self.gigaam_last_used = None
 
 
 state = _ProviderState()
@@ -209,9 +218,25 @@ async def _reconcile_pending():
     finally:
         _reconcile_lock.release()
 
+def _release_idle_gigaam():
+    if not _request_lock.acquire(blocking=False):
+        return
+    try:
+        if (state.entry is not None and state.gigaam_last_used is not None
+                and time.monotonic() - state.gigaam_last_used >= TTL_SECONDS):
+            state.entry.release()
+            state.gigaam_last_used = None
+    finally:
+        _request_lock.release()
+
+
 async def _idle_housekeeping():
     while True:
-        await asyncio.sleep(RECONCILE_IDLE_SECONDS)
+        await asyncio.sleep(min(RECONCILE_IDLE_SECONDS, max(0.1, TTL_SECONDS)))
+        try:
+            await asyncio.to_thread(_release_idle_gigaam)
+        except Exception:
+            logger.exception("failed to release idle gigaam lease")
         if not _request_lock.locked() and not _community_lock.locked():
             await _reconcile_pending()
 
@@ -355,23 +380,26 @@ def _decode_wav(wav_bytes: bytes, cancelled=None, acquisition=None) -> str:
     started = time.perf_counter()
     with _request_lock:
         entry = state.entry
-        # Idempotent while the startup lease is held; re-promotes after a
-        # broker-side eviction of an idle lease.
-        if cancelled is None:
-            entry.acquire()
-        else:
-            _acquire_for_request(entry, cancelled, acquisition)
-        with entry.inference() as model:
-            if cancelled is not None and cancelled.is_set():
-                raise RequestCancelled()
-            entry.touch(active=True)
-            with tempfile.TemporaryDirectory(prefix="gigaam-provider-") as directory:
-                path = os.path.join(directory, "request.wav")
-                with open(path, "wb") as handle:
-                    handle.write(wav_bytes)
-                text = str(model._model.transcribe(path) or "").strip()
+        try:
+            # Idempotent while a request lease is held; re-promotes after a
+            # broker-side eviction of an idle lease.
+            if cancelled is None:
+                entry.acquire()
+            else:
+                _acquire_for_request(entry, cancelled, acquisition)
+            with entry.inference() as model:
                 if cancelled is not None and cancelled.is_set():
                     raise RequestCancelled()
+                entry.touch(active=True)
+                with tempfile.TemporaryDirectory(prefix="gigaam-provider-") as directory:
+                    path = os.path.join(directory, "request.wav")
+                    with open(path, "wb") as handle:
+                        handle.write(wav_bytes)
+                    text = str(model._model.transcribe(path) or "").strip()
+                    if cancelled is not None and cancelled.is_set():
+                        raise RequestCancelled()
+        finally:
+            state.gigaam_last_used = time.monotonic()
     logger.info("decoded %d bytes in %.0f ms", len(wav_bytes), (time.perf_counter() - started) * 1000)
     return text
 
@@ -589,9 +617,8 @@ class _ClosingStreamingResponse(StreamingResponse):
 async def lifespan(_app: FastAPI):
     state.entry = None if os.getenv('WHISPER_STT_ONLY') == '1' else _create_entry()
     state.ready = False
+    state.gigaam_last_used = None
     try:
-        if state.entry is not None:
-            state.entry.acquire()
         state.ready = True
         housekeeping = asyncio.create_task(_idle_housekeeping())
         logger.info("gigaam-v3 provider ready (client_id=%s, model_id=%s)", CLIENT_ID, BROKER_MODEL_ID)
@@ -644,6 +671,8 @@ async def transcriptions(
     log_prob_threshold: float = Form(-1.0),
     compression_ratio_threshold: float = Form(2.4),
 ):
+    if _mesh_worker_enabled():
+        raise HTTPException(status_code=404, detail="not found")
     if model not in (MODEL_NAME, WHISPER, COMMUNITY) or stream != (model in (WHISPER, COMMUNITY)):
         raise HTTPException(status_code=400, detail='expected gigaam-v3 or streaming large-v3')
     if model == MODEL_NAME and os.getenv('WHISPER_STT_ONLY') == '1':
@@ -679,7 +708,7 @@ async def transcriptions(
         'mesh-whisper-community-1' if model == COMMUNITY else 'mesh-whisper-large-v3' if whisper else BROKER_MODEL_ID,
         vram_mb=1536 if model == COMMUNITY else 5200 if whisper else VRAM_MB,
         gpu_priority=MODEL_PRIORITY.get(MODEL_NAME, 10) + 1 if model == COMMUNITY else MODEL_PRIORITY[WHISPER] if whisper else MODEL_PRIORITY.get(MODEL_NAME, 0),
-        cpu_capable=model != COMMUNITY and not whisper, ttl_seconds=120 if whisper else TTL_SECONDS,
+        cpu_capable=model != COMMUNITY and not whisper and not _mesh_worker_enabled(), ttl_seconds=120 if whisper else TTL_SECONDS,
         client_id=CLIENT_ID,
     ))
     if model == WHISPER:
@@ -727,4 +756,60 @@ async def transcriptions(
         text = await _run_request(request, deadline, acquisition, _decode_wav, data)
     except RequestCancelled:
         raise HTTPException(status_code=408, detail='request cancelled') from None
+    return {"text": text}
+
+
+@app.post("/mesh/gigaam")
+async def mesh_gigaam(request: Request):
+    """Private job-runtime invocation; never expose the worker directly."""
+    if not _mesh_worker_enabled():
+        raise HTTPException(status_code=404, detail="not found")
+    if os.getenv("WHISPER_STT_ONLY") == "1":
+        raise HTTPException(status_code=503, detail="gigaam-v3 unavailable on this node")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=400, detail="expected application/json")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_MESH_JSON_BYTES:
+            raise HTTPException(status_code=413, detail="JSON input exceeds limit")
+        body.extend(chunk)
+    try:
+        def unique_pairs(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError("duplicate JSON key")
+                result[key] = value
+            return result
+        payload = json.loads(body, object_pairs_hook=unique_pairs)
+    except (ValueError, UnicodeError, RecursionError):
+        raise HTTPException(status_code=400, detail="invalid JSON") from None
+    if (not isinstance(payload, dict) or set(payload) != {"model", "audio_base64"}
+            or payload["model"] != MODEL_NAME or not isinstance(payload["audio_base64"], str)):
+        raise HTTPException(status_code=400, detail="expected gigaam-v3 and audio_base64")
+    encoded = payload["audio_base64"]
+    if len(encoded) > MAX_BASE64_BYTES:
+        raise HTTPException(status_code=413, detail="audio exceeds upload limit")
+    try:
+        data = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail="invalid audio_base64") from None
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="audio exceeds upload limit")
+    _validate_wav(data)
+    try:
+        deadline = _deadline_seconds(request.headers)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="invalid mesh deadline") from None
+    if CancellableAcquisition is None:
+        raise HTTPException(status_code=503, detail="cancellable broker client unavailable")
+    acquisition = _TrackedAcquisition(CancellableAcquisition(
+        BROKER_MODEL_ID, vram_mb=VRAM_MB,
+        gpu_priority=MODEL_PRIORITY.get(MODEL_NAME, 0),
+        cpu_capable=False, ttl_seconds=TTL_SECONDS, client_id=CLIENT_ID,
+    ))
+    try:
+        text = await _run_request(request, deadline, acquisition, _decode_wav, data)
+    except RequestCancelled:
+        raise HTTPException(status_code=408, detail="request cancelled") from None
     return {"text": text}
