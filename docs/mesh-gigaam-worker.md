@@ -63,8 +63,11 @@ curl -X POST http://127.0.0.1:17654/v1/warm \
   -d '{"models": ["gigaam-v3", "large-v3"], "hold_seconds": 120}'
 ```
 
-It answers once the models have run on a short silence. Until the hold ends no
-other model can push them off the card; after it the usual idle time starts.
-Repeat the request to extend the hold (at most 900 s ahead). While both are
-held, Gemma does not fit next to them on a 12 GB card and waits, so during a
-long call hold only `gigaam-v3`, the model that calls use.
+It answers once the models have run on a short silence, so wait for the answer
+before you dial. Until the hold ends no other model can push them off the card;
+after it the usual idle time starts. Repeat the request to extend the hold (at
+most 900 s ahead), for example every minute during a call.
+
+Calls send `whisper-1`; which model answers it depends on
+`OPENAI_DEFAULT_MODEL`, so hold that one for the whole call. While `large-v3`
+is held, Gemma does not fit next to it on a 12 GB card and waits.
