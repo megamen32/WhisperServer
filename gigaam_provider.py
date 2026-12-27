@@ -417,21 +417,28 @@ def _warm_model(model, seconds):
                 state.whisper = _create_whisper_entry()
             entry = state.whisper if model == WHISPER else state.entry
             entry.acquire()
-            on_gpu = entry.current_device == "cuda"
-            if on_gpu:
-                entry.hold(seconds)
+            _hold_model(model, seconds)
         # The first run after a load is slow, so spend it here.
         if model == WHISPER:
             _whisper_events(_silence_wav(), "ru", {"beam_size": 1, "vad_filter": False})
         else:
             _decode_wav(_silence_wav())
-        held_until = entry.hold(seconds) if on_gpu else None
     except RuntimeError as exc:
         logger.warning("cannot warm %s: %s", model, exc)
         raise HTTPException(status_code=503, detail=f"cannot load {model}") from exc
     took = round(time.monotonic() - started, 2)
-    logger.info("warmed %s in %.2f s, held for %.0f s", model, took, seconds)
-    return {"device": entry.current_device, "took_seconds": took, "held_until": held_until}
+    logger.info("warmed %s in %.2f s", model, took)
+    return {"device": entry.current_device, "took_seconds": took}
+
+
+def _hold_model(model, seconds):
+    entry = state.whisper if model == WHISPER else state.entry
+    if entry.current_device != "cuda":
+        return None  # GigaAM can fall back to the CPU, where nothing pushes it out
+    try:
+        return entry.hold(seconds)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=f"{model} was unloaded") from exc
 
 
 def _silence_wav(seconds=0.5):
@@ -709,7 +716,12 @@ def warm(body: WarmRequest):
         raise HTTPException(status_code=404, detail="not found")
     if MODEL_NAME in body.models and state.entry is None:
         raise HTTPException(status_code=503, detail="gigaam-v3 unavailable on this node")
-    return {"models": {model: _warm_model(model, body.hold_seconds) for model in dict.fromkeys(body.models)}}
+    models = list(dict.fromkeys(body.models))
+    result = {model: _warm_model(model, body.hold_seconds) for model in models}
+    # Loading the next model took time: every hold starts from this answer.
+    for model in models:
+        result[model]["held_until"] = _hold_model(model, body.hold_seconds)
+    return {"models": result}
 
 
 @app.post("/v1/audio/transcriptions")

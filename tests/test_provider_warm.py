@@ -49,6 +49,15 @@ def test_warm_loads_both_models_and_holds_them_two_minutes_by_default(client):
     assert len(client.decoded) == 1
 
 
+def test_every_hold_starts_when_the_answer_is_ready(client, monkeypatch):
+    prepare = provider.prepare_whisper
+    monkeypatch.setattr(provider, "prepare_whisper", lambda name: (time.sleep(0.3), prepare(name))[1])
+    models = client.post("/v1/warm", json={}).json()["models"]
+    answered = time.time()
+    for state in models.values():
+        assert state["held_until"] >= answered + 120 - 0.2
+
+
 def test_warm_one_model_for_a_chosen_time(client):
     response = client.post("/v1/warm", json={"models": ["gigaam-v3"], "hold_seconds": 600})
     assert response.json()["models"]["gigaam-v3"]["held_until"] > time.time() + 590
