@@ -32,11 +32,13 @@ import wave
 from contextlib import asynccontextmanager, contextmanager, ExitStack
 from dataclasses import dataclass
 from threading import Event, Lock
+from typing import Literal
 import httpx
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
 from model_registry import MODEL_PRIORITY
 from prepared_models import cpu_prepared_managed_model, prepare_whisper
@@ -61,6 +63,7 @@ WHISPER = 'large-v3'
 COMMUNITY = 'whisper-community-1'
 SAMPLE_RATE = 16000
 MAX_SECONDS = 20.0
+MAX_HOLD_SECONDS = 900  # a caller that died must not keep the card for longer
 MAX_UPLOAD_BYTES = 1024 * 1024
 MAX_BASE64_BYTES = 4 * ((MAX_UPLOAD_BYTES + 2) // 3)
 MAX_MESH_JSON_BYTES = MAX_BASE64_BYTES + 4096
@@ -223,6 +226,7 @@ def _release_idle_gigaam():
         return
     try:
         if (state.entry is not None and state.gigaam_last_used is not None
+                and not getattr(state.entry, "held", False)
                 and time.monotonic() - state.gigaam_last_used >= TTL_SECONDS):
             state.entry.release()
             state.gigaam_last_used = None
@@ -402,6 +406,42 @@ def _decode_wav(wav_bytes: bytes, cancelled=None, acquisition=None) -> str:
             state.gigaam_last_used = time.monotonic()
     logger.info("decoded %d bytes in %.0f ms", len(wav_bytes), (time.perf_counter() - started) * 1000)
     return text
+
+
+def _warm_model(model, seconds):
+    """Load the model, run it once on silence and hold it on the GPU."""
+    started = time.monotonic()
+    try:
+        with _request_lock:
+            if model == WHISPER and state.whisper is None:
+                state.whisper = _create_whisper_entry()
+            entry = state.whisper if model == WHISPER else state.entry
+            entry.acquire()
+            on_gpu = entry.current_device == "cuda"
+            if on_gpu:
+                entry.hold(seconds)
+        # The first run after a load is slow, so spend it here.
+        if model == WHISPER:
+            _whisper_events(_silence_wav(), "ru", {"beam_size": 1, "vad_filter": False})
+        else:
+            _decode_wav(_silence_wav())
+        held_until = entry.hold(seconds) if on_gpu else None
+    except RuntimeError as exc:
+        logger.warning("cannot warm %s: %s", model, exc)
+        raise HTTPException(status_code=503, detail=f"cannot load {model}") from exc
+    took = round(time.monotonic() - started, 2)
+    logger.info("warmed %s in %.2f s, held for %.0f s", model, took, seconds)
+    return {"device": entry.current_device, "took_seconds": took, "held_until": held_until}
+
+
+def _silence_wav(seconds=0.5):
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(SAMPLE_RATE)
+        handle.writeframes(b"\x00\x00" * int(seconds * SAMPLE_RATE))
+    return buffer.getvalue()
 
 
 @contextmanager
@@ -650,6 +690,26 @@ async def health():
     with _unresolved_lock:
         unresolved = len(_unresolved_acquisitions)
     return {"status": "ok", "model": MODEL_NAME, "ready": state.ready, "unresolved_leases": unresolved}
+
+
+class WarmRequest(BaseModel):
+    models: list[Literal["gigaam-v3", "large-v3"]] = Field(default=[MODEL_NAME, WHISPER], min_length=1)
+    hold_seconds: float = Field(default=120, ge=1, le=MAX_HOLD_SECONDS)
+
+
+@app.post("/v1/warm")
+def warm(body: WarmRequest):
+    """Load models before they are needed and keep them for hold_seconds.
+
+    Until the hold ends no other model can push them off the card; after it the
+    usual idle TTL starts. Repeat the call to extend the hold. A caller that
+    does not want to wait may close the connection: loading goes on.
+    """
+    if _mesh_worker_enabled():
+        raise HTTPException(status_code=404, detail="not found")
+    if MODEL_NAME in body.models and state.entry is None:
+        raise HTTPException(status_code=503, detail="gigaam-v3 unavailable on this node")
+    return {"models": {model: _warm_model(model, body.hold_seconds) for model in dict.fromkeys(body.models)}}
 
 
 @app.post("/v1/audio/transcriptions")

@@ -51,3 +51,20 @@ MeshCore idle container removal provides process-level scale-to-zero;
 the provider does not terminate its own process. Cancellation and unresolved
 broker leases use the existing provider reconciliation path. No automatic
 alternative model or local decode fallback is introduced.
+
+## Warm-up before a call
+
+The provider (loopback `127.0.0.1:17654`) loads models ahead of time and keeps
+them on the GPU:
+
+```
+curl -X POST http://127.0.0.1:17654/v1/warm \
+  -H 'Content-Type: application/json' \
+  -d '{"models": ["gigaam-v3", "large-v3"], "hold_seconds": 120}'
+```
+
+It answers once the models have run on a short silence. Until the hold ends no
+other model can push them off the card; after it the usual idle time starts.
+Repeat the request to extend the hold (at most 900 s ahead). While both are
+held, Gemma does not fit next to them on a 12 GB card and waits, so during a
+long call hold only `gigaam-v3`, the model that calls use.
