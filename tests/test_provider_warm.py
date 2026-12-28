@@ -24,6 +24,9 @@ def client(runtime, monkeypatch):
     decoded = []
 
     class Whisper:
+        def detect_language(self, audio):
+            return "ru", 1.0, []
+
         def __init__(self, *args, **kwargs):
             pass
 

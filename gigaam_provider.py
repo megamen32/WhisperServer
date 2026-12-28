@@ -90,6 +90,13 @@ def _keep_in_ram(name, to_ram, to_gpu):
     return {**options, "pinned": True} if setting.unload == "never" else options
 
 
+def _first_run(whisper):
+    """The first run reads libraries from disk and is slow: it belongs to the load."""
+    import numpy
+    whisper.detect_language(numpy.zeros(SAMPLE_RATE, dtype="float32"))
+    return whisper
+
+
 def _create_cpu_entry(name):
     """A CPU copy of a model: "gigaam-v3-cpu", or "<faster-whisper model>-cpu"."""
     model, threads = name.removesuffix("-cpu"), state.pool.setting(name).threads
@@ -106,11 +113,8 @@ def _create_cpu_entry(name):
                 silence.flush()
                 loaded._model.transcribe(silence.name)  # the first run is slow: not on a request
             return loaded
-        import numpy
         from faster_whisper import WhisperModel
-        loaded = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads)
-        loaded.detect_language(numpy.zeros(SAMPLE_RATE, dtype="float32"))
-        return loaded
+        return _first_run(WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads))
     return ResidentModel(load)
 
 
@@ -143,7 +147,7 @@ def _create_whisper_entry():
 
     return cpu_prepared_managed_model(
         ManagedModel, prepare=lambda: prepare_whisper(WHISPER),
-        promote=lambda path: WhisperModel(path, device='cuda', compute_type='float16'),
+        promote=lambda path: _first_run(WhisperModel(path, device='cuda', compute_type='float16')),
         discard=lambda path: None, model_id='mesh-whisper-large-v3',
         client_id=CLIENT_ID, vram_mb=5200, gpu_priority=MODEL_PRIORITY[WHISPER],
         cpu_capable=False,
