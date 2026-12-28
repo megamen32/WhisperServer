@@ -184,6 +184,12 @@ class GigaAMModel:
             from transformers import AutoModel
         except ImportError as exc:
             raise RuntimeError("GigaAM-v3 requires transformers and its runtime dependencies") from exc
+        from huggingface_hub import try_to_load_from_cache
+        from prepared_models import read_ahead
+        for name in ("model.safetensors", "pytorch_model.bin"):
+            weights = try_to_load_from_cache(GIGAAM_V3_HF_ID, name, revision=GIGAAM_V3_REVISION)
+            if isinstance(weights, str):
+                read_ahead(weights)
         model = AutoModel.from_pretrained(GIGAAM_V3_HF_ID, revision=GIGAAM_V3_REVISION, trust_remote_code=True)
         model = model.to(device)
         model.eval()

@@ -9,6 +9,18 @@ import traceback
 log = logging.getLogger(__name__)
 
 
+def read_ahead(path) -> None:
+    """Bring a weights file into the page cache without holding the GIL.
+
+    Model loaders read their files under the GIL: on a busy disk that freezes
+    every request of the process, also those another model could answer.
+    """
+    with Path(path).open('rb') as weights:
+        buffer = bytearray(4 * 1024 * 1024)
+        while weights.readinto(buffer):
+            pass
+
+
 def prepare_whisper(model_name: str) -> str:
     from faster_whisper.utils import download_model
     from huggingface_hub.errors import LocalEntryNotFoundError
@@ -18,10 +30,7 @@ def prepare_whisper(model_name: str) -> str:
     except LocalEntryNotFoundError:
         path = download_model(model_name)
     # CTranslate2 can block longer than the broker lease on cold storage.
-    with (Path(path) / 'model.bin').open('rb') as weights:
-        buffer = bytearray(4 * 1024 * 1024)
-        while weights.readinto(buffer):
-            pass
+    read_ahead(Path(path) / 'model.bin')
     return path
 
 
