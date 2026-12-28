@@ -9,7 +9,6 @@
       "standby_after_ms": 1000
     },
     "gigaam-v3": {
-      "keep_in_ram": true,
       "standby": [
         "gigaam-v3-cpu"
       ],
