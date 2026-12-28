@@ -72,6 +72,10 @@ def ask(client, **fields):
     return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
 
 
+def test_health_tells_the_gateway_that_a_standby_can_answer(client):
+    assert client.get("/health").json()["standby_ms"] == {"large-v3": 50}
+
+
 def test_russian_is_answered_by_gigaam_and_the_rest_by_a_small_whisper(client):
     started = time.time()
     done = ask(client, language="ru")[-1]

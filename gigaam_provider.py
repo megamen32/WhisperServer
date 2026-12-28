@@ -788,7 +788,11 @@ async def health():
     with _unresolved_lock:
         unresolved = len(_unresolved_acquisitions)
     loaded = [name for name, entry in state.pool.entries.items() if getattr(entry, "ready", False)]
-    return {"status": "ok", "model": MODEL_NAME, "ready": state.ready, "loaded": loaded,
+    # For the gateway: how long a request may wait for the card before it comes
+    # here without one, because a loaded CPU model can answer it.
+    standby_ms = {name: setting.standby_after_ms for name, setting in state.pool.settings.items()
+                  if set(setting.standby) & set(loaded)}
+    return {"status": "ok", "model": MODEL_NAME, "ready": state.ready, "loaded": loaded, "standby_ms": standby_ms,
             "unresolved_leases": unresolved}
 
 
