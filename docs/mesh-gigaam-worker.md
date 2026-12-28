@@ -45,11 +45,14 @@ Broker reservations and runtime job budget must be coherent on each host.
 The worker accepts only `POST /mesh/gigaam` JSON with exactly
 `{"model":"gigaam-v3","audio_base64":"..."}`, one prepared mono PCM s16le
 16 kHz WAV of at most 20 seconds and 1 MiB. It returns `{"text":"..."}`
-only after decode. Readiness doesn't allocate model weights. First decode
-takes the broker lease, idle housekeeping releases it (default 120 s).
-MeshCore idle container removal provides process-level scale-to-zero;
-the provider does not terminate its own process. Cancellation and unresolved
-broker leases use the existing provider reconciliation path. No automatic
+only after decode. Readiness doesn't allocate model weights. The private
+worker ignores the shared loopback provider's `MESHCOMPUTE_MODELS` standby
+settings and serves only GigaAM. First decode takes the broker lease.
+The broker can evict an idle lease when other work needs it; MeshCore
+idle container removal provides process-level scale-to-zero, and provider
+shutdown releases its lease. The provider does not terminate its own process.
+Cancellation and unresolved broker leases use the existing provider
+reconciliation path. No automatic
 alternative model or local decode fallback is introduced.
 
 ## Warm-up before a call

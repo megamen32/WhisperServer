@@ -747,7 +747,9 @@ class _ClosingStreamingResponse(StreamingResponse):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    state.pool = ModelPool(load_model_settings())
+    # The private job has one model and its own lifecycle. The shared provider
+    # settings may preload unrelated GPU models or permit CPU substitution.
+    state.pool = ModelPool({} if _mesh_worker_enabled() else load_model_settings())
     state.entry = None if os.getenv('WHISPER_STT_ONLY') == '1' else _create_entry()
     if state.entry is not None:
         state.pool.add(MODEL_NAME, state.entry)
