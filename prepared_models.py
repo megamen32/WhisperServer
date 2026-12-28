@@ -9,6 +9,18 @@ import traceback
 log = logging.getLogger(__name__)
 
 
+def read_ahead(path) -> None:
+    """Bring a weights file into the page cache without holding the GIL.
+
+    Model loaders read their files under the GIL: on a busy disk that freezes
+    every request of the process, also those another model could answer.
+    """
+    with Path(path).open('rb') as weights:
+        buffer = bytearray(4 * 1024 * 1024)
+        while weights.readinto(buffer):
+            pass
+
+
 def prepare_whisper(model_name: str) -> str:
     from faster_whisper.utils import download_model
     from huggingface_hub.errors import LocalEntryNotFoundError
@@ -18,10 +30,7 @@ def prepare_whisper(model_name: str) -> str:
     except LocalEntryNotFoundError:
         path = download_model(model_name)
     # CTranslate2 can block longer than the broker lease on cold storage.
-    with (Path(path) / 'model.bin').open('rb') as weights:
-        buffer = bytearray(4 * 1024 * 1024)
-        while weights.readinto(buffer):
-            pass
+    read_ahead(Path(path) / 'model.bin')
     return path
 
 
@@ -77,7 +86,9 @@ def cpu_prepared_managed_model(managed_type, *, prepare, promote, discard, **opt
                         # then unloads it, and the weights are prepared below,
                         # before a new lease is asked for.
                         self.touch(active=True)
-                    if getattr(self, "model", None) is None or getattr(self, "current_device", None) != "cuda":
+                    on_gpu = getattr(self, "model", None) is not None and getattr(self, "current_device", None) == "cuda"
+                    # Weights kept in RAM (keep_in_ram) need no second reading.
+                    if not on_gpu and getattr(self, "parked", None) is None:
                         if phase_hook is not None:
                             phase_hook("preparing_cpu")
                         self._prepared_cpu = prepare()

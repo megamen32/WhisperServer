@@ -38,7 +38,7 @@
 | Переменная | Значение по умолчанию | Описание |
 |---|---|---|
 | `CUDABROKER_CLIENT_ID` | `whisper` | id клиента в broker |
-| `CUDABROKER_WHISPER_TTL_SECONDS` | `900` | сколько держать модель после последнего использования |
+| `MESHCOMPUTE_MODELS` | пусто | файл настроек моделей: где держать, можно ли вытеснять, держать ли веса в памяти, кто отвечает на время загрузки; формат в cudabroker `docs/model-settings.md` |
 | `CUDABROKER_VRAM_MB_<MODEL>` | встроенная таблица | override оценки VRAM для модели |
 | `CUDABROKER_CPU_CAPABLE_<MODEL>` | встроенная таблица | можно ли безопасно выполнить модель на CPU |
 

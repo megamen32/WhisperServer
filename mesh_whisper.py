@@ -23,13 +23,14 @@ import threading
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterable
+from uuid import uuid4
 
 from transcription_types import ParakeetInfo, ParakeetSegment, ParakeetWord
 
 MESH_WHISPER_MODEL = "large-v3"
 MESH_INPUT_LIMIT_BYTES = 1024 * 1024
 MESH_RESPONSE_LIMIT_BYTES = 1024 * 1024
-MESH_TIMEOUT_SECONDS = 115.0
+MESH_TIMEOUT_SECONDS = 300.0  # a cold model load on a busy disk can take over 115 s
 
 
 def is_mesh_whisper(model_name: str) -> bool:
@@ -107,6 +108,8 @@ class RemoteWhisperModel:
     # The web preview/chunk-plan paths stay on local models; the mesh serves
     # whole jobs through the standard transcribe contract only.
     supports_audio_chunks = False
+    # The CPU model that answered a part of this job while large-v3 was loading.
+    standby_model = None
 
     def __init__(self, client):
         self._client = client
@@ -119,10 +122,11 @@ class RemoteWhisperModel:
         audio = Audio(filename=os.path.basename(chunk_path), data=data, model=MESH_WHISPER_MODEL)
         text = ''
         done = None
-        group = getattr(self, 'placement_group', None)
+        # Without a group the gateway always uses its first GPU node.
+        group = getattr(self, 'placement_group', None) or uuid4().hex
         stream = self._client.transcribe_stream(
             StreamAudio(audio, language, vad_filter=bool(vad_filter), cache=False, options=options,
-                        **({'placement_group': group} if group is not None else {})))
+                        placement_group=group))
         events = _stream_events(stream, check_cancel) if check_cancel is not None else _collect_events(stream)
         try:
             for event in events:
@@ -152,8 +156,11 @@ class RemoteWhisperModel:
             close = getattr(events, 'close', None)
             if close is not None:
                 close()
-        if not done or done.get("served_model") != MESH_WHISPER_MODEL:
-            raise RuntimeError("Incomplete transcription or wrong model")
+        served = (done or {}).get("served_model")
+        if served != MESH_WHISPER_MODEL:
+            if not served or done.get("requested_model") != MESH_WHISPER_MODEL:
+                raise RuntimeError("Incomplete transcription or wrong model")
+            self.standby_model = served
         if text != str(done.get("text") or ""):
             raise RuntimeError("Incomplete transcription or wrong model")
     def _decode_chunk_events(self, chunk_path, language, vad_filter, options, check_cancel=None):

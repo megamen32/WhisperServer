@@ -1,0 +1,26 @@
+{
+  "models": {
+    "large-v3": {
+      "keep_in_ram": true,
+      "standby": [
+        "gigaam-v3-cpu",
+        "base-cpu"
+      ],
+      "standby_after_ms": 1000
+    },
+    "gigaam-v3": {
+      "standby": [
+        "gigaam-v3-cpu"
+      ],
+      "standby_after_ms": 1000
+    },
+    "base-cpu": {
+      "device": "cpu",
+      "threads": 6
+    },
+    "gigaam-v3-cpu": {
+      "device": "cpu",
+      "threads": 6
+    }
+  }
+}

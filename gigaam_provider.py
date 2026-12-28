@@ -8,10 +8,12 @@ Run without the web .env:
     python -m uvicorn gigaam_provider:app --host 127.0.0.1 --port 17654
 
 The GPU is mandatory: weights are only ever loaded through a cudabroker lease
-(the same reservation and TTL as the main whisper service, under a distinct
+(the same reservation as the main whisper service, under a distinct
 client_id). One request decodes at a time; startup does not acquire a model.
-The first request acquires the lease, released on idle timeout/shutdown; each request re-asserts the lease so a
-broker-side eviction recovers transparently. No VAD, no rechunking, no
+The lease is kept until another model needs the card; each request re-asserts it, so a
+broker-side eviction recovers transparently. MESHCOMPUTE_MODELS names the model
+settings file (see cudabroker docs/model-settings.md): what stays in RAM and
+which CPU model answers while a GPU model loads. No VAD, no rechunking, no
 retries: the prepared mono 16 kHz s16le WAV (<= 20 s, <= 1 MiB) is decoded in
 one call, exactly like one GigaAM chunk.
 """
@@ -32,11 +34,13 @@ import wave
 from contextlib import asynccontextmanager, contextmanager, ExitStack
 from dataclasses import dataclass
 from threading import Event, Lock
+from typing import Literal
 import httpx
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
 
 from model_registry import MODEL_PRIORITY
 from prepared_models import cpu_prepared_managed_model, prepare_whisper
@@ -47,8 +51,11 @@ GigaAMModel = LazyImport("gigaam_backend", "GigaAMModel")
 try:
     from cudabroker_client import CancellableAcquisition, ManagedModel
     from cudabroker_client.managed import AcquisitionError
+    from cudabroker_client.pool import ModelPool, ResidentModel
+    from cudabroker_client.settings import load_model_settings
 except Exception:
     ManagedModel = None  # type: ignore[assignment]
+    ModelPool = None
     CancellableAcquisition = None
     AcquisitionError = RuntimeError
 
@@ -61,6 +68,7 @@ WHISPER = 'large-v3'
 COMMUNITY = 'whisper-community-1'
 SAMPLE_RATE = 16000
 MAX_SECONDS = 20.0
+MAX_HOLD_SECONDS = 900  # a caller that died must not keep the card for longer
 MAX_UPLOAD_BYTES = 1024 * 1024
 MAX_BASE64_BYTES = 4 * ((MAX_UPLOAD_BYTES + 2) // 3)
 MAX_MESH_JSON_BYTES = MAX_BASE64_BYTES + 4096
@@ -68,12 +76,46 @@ MAX_MESH_JSON_BYTES = MAX_BASE64_BYTES + 4096
 # Service env names (reported to the integrator):
 CLIENT_ID = os.getenv("GIGAAM_PROVIDER_CLIENT_ID", "gigaam-provider")
 BROKER_MODEL_ID = os.getenv("GIGAAM_PROVIDER_BROKER_MODEL_ID", "whisper-gigaam-v3")
-TTL_SECONDS = float(os.getenv("GIGAAM_PROVIDER_TTL_SECONDS", "120"))
 VRAM_MB = int(os.getenv("GIGAAM_PROVIDER_VRAM_MB", "2000"))
 
 
 def _mesh_worker_enabled():
     return os.getenv("WHISPER_MESH_GIGAAM_WORKER") == "1"
+
+
+def _keep_in_ram(name, to_ram, to_gpu):
+    """Options that park a model's weights in RAM, if its settings ask for it."""
+    setting = state.pool.setting(name)
+    options = {"to_ram": to_ram, "to_gpu": to_gpu} if setting.keep_in_ram else {}
+    return {**options, "pinned": True} if setting.unload == "never" else options
+
+
+def _first_run(whisper):
+    """The first run reads libraries from disk and is slow: it belongs to the load."""
+    import numpy
+    whisper.detect_language(numpy.zeros(SAMPLE_RATE, dtype="float32"))
+    return whisper
+
+
+def _create_cpu_entry(name):
+    """A CPU copy of a model: "gigaam-v3-cpu", or "<faster-whisper model>-cpu"."""
+    model, threads = name.removesuffix("-cpu"), state.pool.setting(name).threads
+
+    def load():
+        if model == MODEL_NAME:
+            if threads:
+                torch.set_num_threads(threads)
+            loaded = GigaAMModel.from_pretrained("cpu")
+            with tempfile.NamedTemporaryFile(suffix=".wav") as silence:
+                with wave.open(silence, "wb") as audio:
+                    audio.setparams((1, 2, SAMPLE_RATE, 0, "NONE", ""))
+                    audio.writeframes(bytes(2 * SAMPLE_RATE))
+                silence.flush()
+                loaded._model.transcribe(silence.name)  # the first run is slow: not on a request
+            return loaded
+        from faster_whisper import WhisperModel
+        return _first_run(WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads))
+    return ResidentModel(load)
 
 
 def _create_entry():
@@ -94,9 +136,9 @@ def _create_entry():
         vram_mb=VRAM_MB,
         gpu_priority=MODEL_PRIORITY.get(MODEL_NAME, 0),
         cpu_capable=not _mesh_worker_enabled(),
-        ttl_seconds=TTL_SECONDS,
         cpu_fallback=None if _mesh_worker_enabled() else lambda: GigaAMModel.from_pretrained("cpu"),
         client_id=CLIENT_ID,
+        **_keep_in_ram(MODEL_NAME, lambda model: model.to_device("cpu"), lambda model: model.to_device("cuda")),
     )
 
 
@@ -105,10 +147,12 @@ def _create_whisper_entry():
 
     return cpu_prepared_managed_model(
         ManagedModel, prepare=lambda: prepare_whisper(WHISPER),
-        promote=lambda path: WhisperModel(path, device='cuda', compute_type='float16'),
+        promote=lambda path: _first_run(WhisperModel(path, device='cuda', compute_type='float16')),
         discard=lambda path: None, model_id='mesh-whisper-large-v3',
         client_id=CLIENT_ID, vram_mb=5200, gpu_priority=MODEL_PRIORITY[WHISPER],
-        cpu_capable=False, ttl_seconds=120,
+        cpu_capable=False,
+        **_keep_in_ram(WHISPER, lambda model: model.model.unload_model(to_cpu=True),
+                       lambda model: model.model.load_model()),
     )
 
 
@@ -117,11 +161,19 @@ class _ProviderState:
         self.entry = None
         self.whisper = None
         self.ready = False
-        self.gigaam_last_used = None
+        self.pool = ModelPool({}) if ModelPool else None
 
 
 state = _ProviderState()
+
+
+def _entry(model):
+    if model == WHISPER and state.whisper is None:
+        state.whisper = _create_whisper_entry()
+        state.pool.add(WHISPER, state.whisper)
+    return state.whisper if model == WHISPER else state.entry
 _request_lock = Lock()
+_whisper_lock = Lock()  # a slow load of one model must not stop the other
 _community_lock = Lock()
 _unresolved_acquisitions = []
 _blocked_identities = set()
@@ -218,26 +270,10 @@ async def _reconcile_pending():
     finally:
         _reconcile_lock.release()
 
-def _release_idle_gigaam():
-    if not _request_lock.acquire(blocking=False):
-        return
-    try:
-        if (state.entry is not None and state.gigaam_last_used is not None
-                and time.monotonic() - state.gigaam_last_used >= TTL_SECONDS):
-            state.entry.release()
-            state.gigaam_last_used = None
-    finally:
-        _request_lock.release()
-
-
 async def _idle_housekeeping():
     while True:
-        await asyncio.sleep(min(RECONCILE_IDLE_SECONDS, max(0.1, TTL_SECONDS)))
-        try:
-            await asyncio.to_thread(_release_idle_gigaam)
-        except Exception:
-            logger.exception("failed to release idle gigaam lease")
-        if not _request_lock.locked() and not _community_lock.locked():
+        await asyncio.sleep(RECONCILE_IDLE_SECONDS)
+        if not any(lock.locked() for lock in (_request_lock, _whisper_lock, _community_lock)):
             await _reconcile_pending()
 
 
@@ -378,30 +414,71 @@ def _validate_wav(data: bytes) -> int:
 def _decode_wav(wav_bytes: bytes, cancelled=None, acquisition=None) -> str:
     """One prepared WAV in, one decode out; requests are serialized."""
     started = time.perf_counter()
+    name = state.pool.pick(MODEL_NAME, lambda standby: standby == f"{MODEL_NAME}-cpu")
+    if name != MODEL_NAME:
+        return _standby_text(name, wav_bytes)
     with _request_lock:
         entry = state.entry
-        try:
-            # Idempotent while a request lease is held; re-promotes after a
-            # broker-side eviction of an idle lease.
-            if cancelled is None:
-                entry.acquire()
-            else:
-                _acquire_for_request(entry, cancelled, acquisition)
-            with entry.inference() as model:
+        # Idempotent while a request lease is held; re-promotes after a
+        # broker-side eviction of an idle lease.
+        if cancelled is None:
+            entry.acquire()
+        else:
+            _acquire_for_request(entry, cancelled, acquisition)
+        with entry.inference() as model:
+            if cancelled is not None and cancelled.is_set():
+                raise RequestCancelled()
+            entry.touch(active=True)
+            with tempfile.TemporaryDirectory(prefix="gigaam-provider-") as directory:
+                path = os.path.join(directory, "request.wav")
+                with open(path, "wb") as handle:
+                    handle.write(wav_bytes)
+                text = str(model._model.transcribe(path) or "").strip()
                 if cancelled is not None and cancelled.is_set():
                     raise RequestCancelled()
-                entry.touch(active=True)
-                with tempfile.TemporaryDirectory(prefix="gigaam-provider-") as directory:
-                    path = os.path.join(directory, "request.wav")
-                    with open(path, "wb") as handle:
-                        handle.write(wav_bytes)
-                    text = str(model._model.transcribe(path) or "").strip()
-                    if cancelled is not None and cancelled.is_set():
-                        raise RequestCancelled()
-        finally:
-            state.gigaam_last_used = time.monotonic()
     logger.info("decoded %d bytes in %.0f ms", len(wav_bytes), (time.perf_counter() - started) * 1000)
     return text
+
+
+def _warm_model(model, seconds):
+    """Load the model, run it once on silence and hold it on the GPU."""
+    started = time.monotonic()
+    try:
+        entry = _entry(model)
+        with _whisper_lock if model == WHISPER else _request_lock:
+            entry.acquire()
+            _hold_model(model, seconds)
+        # The first run after a load is slow, so spend it here.
+        if model == WHISPER:
+            _whisper_events(_silence_wav(), "ru", {"beam_size": 1, "vad_filter": False})
+        else:
+            _decode_wav(_silence_wav())
+    except RuntimeError as exc:
+        logger.warning("cannot warm %s: %s", model, exc)
+        raise HTTPException(status_code=503, detail=f"cannot load {model}") from exc
+    took = round(time.monotonic() - started, 2)
+    logger.info("warmed %s in %.2f s", model, took)
+    return {"device": entry.current_device, "took_seconds": took}
+
+
+def _hold_model(model, seconds):
+    entry = _entry(model)
+    if entry.current_device != "cuda":
+        return None  # GigaAM can fall back to the CPU, where nothing pushes it out
+    try:
+        return entry.hold(seconds)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=f"{model} was unloaded") from exc
+
+
+def _silence_wav(seconds=0.5):
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(SAMPLE_RATE)
+        handle.writeframes(b"\x00\x00" * int(seconds * SAMPLE_RATE))
+    return buffer.getvalue()
 
 
 @contextmanager
@@ -420,11 +497,66 @@ def _inference_log(model, device):
                                               gpu_uuid=uuid, start_ns=start, end_ns=time.time_ns())))
 
 
+def _serves(data, language, options):
+    """Which standby can take this request: GigaAM knows only Russian and no word times."""
+    spoken = []
+
+    def serves(standby):
+        if options.get('word_timestamps'):
+            return False
+        if not standby.startswith(MODEL_NAME):
+            return True
+        if not spoken and (found := language or _detect_language(data)):
+            spoken.append(found)
+        return spoken == ['ru']
+    return serves
+
+
+def _detect_language(data):
+    from faster_whisper.audio import decode_audio
+    for name in state.pool.setting(WHISPER).standby:
+        if not name.startswith(MODEL_NAME) and state.pool.entries[name].ready:
+            with state.pool.entries[name].inference() as model:
+                return model.detect_language(decode_audio(io.BytesIO(data), sampling_rate=SAMPLE_RATE))[0]
+    return None
+
+
+def _standby_text(name, data):
+    with state.pool.entries[name].inference() as model, tempfile.TemporaryDirectory(prefix="gigaam-provider-") as directory:
+        path = os.path.join(directory, "request.wav")
+        with open(path, "wb") as handle:
+            handle.write(data)
+        with _inference_log(name, 'cpu'):
+            return str(model._model.transcribe(path) or "").strip()
+
+
+def _standby_events(name, data, language, options, emit):
+    """The same events as large-v3 gives; the last one names the model that answered."""
+    if name.startswith(MODEL_NAME):
+        text, language, probability = _standby_text(name, data), 'ru', 1.0
+        parts = [(text, 0.0, _validate_wav(data) / SAMPLE_RATE)] if text else []
+    else:
+        with state.pool.entries[name].inference() as model, _inference_log(name, 'cpu'):
+            segments, info = model.transcribe(io.BytesIO(data), language=language, **{**options, 'beam_size': 1})
+            parts = [(segment.text, segment.start, segment.end) for segment in segments]
+        language, probability = info.language, info.language_probability
+    events = [dict(type='transcript.text.delta', delta=text, segment_id=str(i), start=start, end=end)
+              for i, (text, start, end) in enumerate(parts)]
+    events.append(dict(type='transcript.text.done', served_model=name, requested_model=WHISPER,
+                       text=''.join(part[0] for part in parts), language=language, language_probability=probability))
+    if emit is None:
+        return events
+    for event in events:
+        emit(event)
+
+
 def _whisper_events(data, language, options, cancelled=None, acquisition=None, emit=None):
-    with _request_lock:
-        if state.whisper is None:
-            state.whisper = _create_whisper_entry()
-        entry = state.whisper
+    entry = _entry(WHISPER)
+    name = state.pool.pick(WHISPER, _serves(data, language, options),
+                           cancelled.is_set if cancelled is not None else lambda: False)
+    if name != WHISPER:
+        return _standby_events(name, data, language, options, emit)
+    with _whisper_lock:
         if cancelled is None:
             entry.acquire()
         else:
@@ -506,7 +638,7 @@ def _diarization_events(fd, cancelled, acquisition, emit):
                         return model.to_device('cuda')
                     entry = ManagedModel(model_id='mesh-whisper-community-1', loader=promote,
                                          vram_mb=1536, gpu_priority=MODEL_PRIORITY.get(MODEL_NAME, 10) + 1,
-                                         cpu_capable=False, ttl_seconds=TTL_SECONDS, client_id=CLIENT_ID)
+                                         cpu_capable=False, client_id=CLIENT_ID)
                     _acquire_for_request(entry, cancelled, acquisition, native=True)
                     model = scope.enter_context(entry.inference())
                     check()
@@ -615,11 +747,21 @@ class _ClosingStreamingResponse(StreamingResponse):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    state.pool = ModelPool(load_model_settings())
     state.entry = None if os.getenv('WHISPER_STT_ONLY') == '1' else _create_entry()
+    if state.entry is not None:
+        state.pool.add(MODEL_NAME, state.entry)
+    for name, setting in state.pool.settings.items():
+        if setting.device == 'cpu':
+            state.pool.add(name, _create_cpu_entry(name))
+        elif name == WHISPER:
+            _entry(WHISPER)
+        elif name != MODEL_NAME:
+            raise RuntimeError(f'{name}: this service has no such GPU model')
     state.ready = False
-    state.gigaam_last_used = None
     try:
         state.ready = True
+        state.pool.start()
         housekeeping = asyncio.create_task(_idle_housekeeping())
         logger.info("gigaam-v3 provider ready (client_id=%s, model_id=%s)", CLIENT_ID, BROKER_MODEL_ID)
         yield
@@ -649,7 +791,38 @@ app = FastAPI(title="GigaAM-v3 provider", lifespan=lifespan)
 async def health():
     with _unresolved_lock:
         unresolved = len(_unresolved_acquisitions)
-    return {"status": "ok", "model": MODEL_NAME, "ready": state.ready, "unresolved_leases": unresolved}
+    loaded = [name for name, entry in state.pool.entries.items() if getattr(entry, "ready", False)]
+    # For the gateway: how long a request may wait for the card before it comes
+    # here without one, because a loaded CPU model can answer it.
+    standby_ms = {name: setting.standby_after_ms for name, setting in state.pool.settings.items()
+                  if set(setting.standby) & set(loaded)}
+    return {"status": "ok", "model": MODEL_NAME, "ready": state.ready, "loaded": loaded, "standby_ms": standby_ms,
+            "unresolved_leases": unresolved}
+
+
+class WarmRequest(BaseModel):
+    models: list[Literal["gigaam-v3", "large-v3"]] = Field(default=[MODEL_NAME, WHISPER], min_length=1)
+    hold_seconds: float = Field(default=120, ge=1, le=MAX_HOLD_SECONDS)
+
+
+@app.post("/v1/warm")
+def warm(body: WarmRequest):
+    """Load models before they are needed and keep them for hold_seconds.
+
+    Until the hold ends no other model can push them off the card; after it one
+    can, when it needs the room. Repeat the call to extend the hold. A caller that
+    does not want to wait may close the connection: loading goes on.
+    """
+    if _mesh_worker_enabled():
+        raise HTTPException(status_code=404, detail="not found")
+    if MODEL_NAME in body.models and state.entry is None:
+        raise HTTPException(status_code=503, detail="gigaam-v3 unavailable on this node")
+    models = list(dict.fromkeys(body.models))
+    result = {model: _warm_model(model, body.hold_seconds) for model in models}
+    # Loading the next model took time: every hold starts from this answer.
+    for model in models:
+        result[model]["held_until"] = _hold_model(model, body.hold_seconds)
+    return {"models": result}
 
 
 @app.post("/v1/audio/transcriptions")
@@ -708,7 +881,7 @@ async def transcriptions(
         'mesh-whisper-community-1' if model == COMMUNITY else 'mesh-whisper-large-v3' if whisper else BROKER_MODEL_ID,
         vram_mb=1536 if model == COMMUNITY else 5200 if whisper else VRAM_MB,
         gpu_priority=MODEL_PRIORITY.get(MODEL_NAME, 10) + 1 if model == COMMUNITY else MODEL_PRIORITY[WHISPER] if whisper else MODEL_PRIORITY.get(MODEL_NAME, 0),
-        cpu_capable=model != COMMUNITY and not whisper and not _mesh_worker_enabled(), ttl_seconds=120 if whisper else TTL_SECONDS,
+        cpu_capable=model != COMMUNITY and not whisper and not _mesh_worker_enabled(),
         client_id=CLIENT_ID,
     ))
     if model == WHISPER:
@@ -806,7 +979,7 @@ async def mesh_gigaam(request: Request):
     acquisition = _TrackedAcquisition(CancellableAcquisition(
         BROKER_MODEL_ID, vram_mb=VRAM_MB,
         gpu_priority=MODEL_PRIORITY.get(MODEL_NAME, 0),
-        cpu_capable=False, ttl_seconds=TTL_SECONDS, client_id=CLIENT_ID,
+        cpu_capable=False, client_id=CLIENT_ID,
     ))
     try:
         text = await _run_request(request, deadline, acquisition, _decode_wav, data)
