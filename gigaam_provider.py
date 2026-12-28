@@ -492,9 +492,9 @@ def _serves(data, language, options):
             return False
         if not standby.startswith(MODEL_NAME):
             return True
-        if not spoken:
-            spoken.append(language or _detect_language(data))
-        return spoken[0] == 'ru'
+        if not spoken and (found := language or _detect_language(data)):
+            spoken.append(found)
+        return spoken == ['ru']
     return serves
 
 
@@ -538,7 +538,8 @@ def _standby_events(name, data, language, options, emit):
 
 def _whisper_events(data, language, options, cancelled=None, acquisition=None, emit=None):
     entry = _entry(WHISPER)
-    name = state.pool.pick(WHISPER, _serves(data, language, options))
+    name = state.pool.pick(WHISPER, _serves(data, language, options),
+                           cancelled.is_set if cancelled is not None else lambda: False)
     if name != WHISPER:
         return _standby_events(name, data, language, options, emit)
     with _whisper_lock:
