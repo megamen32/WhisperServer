@@ -2,10 +2,12 @@
 from contextlib import contextmanager
 
 import cudabroker_client.managed as client
+import pytest
 from prepared_models import cpu_prepared_managed_model
 
 
-def test_request_after_an_idle_eviction_prepares_and_loads_again(monkeypatch):
+@pytest.mark.parametrize("keep_in_ram", [False, True])
+def test_request_after_an_eviction_loads_again(monkeypatch, keep_in_ram):
     events, leases = [], []
 
     class Lease:
@@ -37,11 +39,13 @@ def test_request_after_an_idle_eviction_prepares_and_loads_again(monkeypatch):
         discard=lambda weights: None,
         model_id="m",
         vram_mb=1,
+        **({"to_ram": lambda model: None, "to_gpu": lambda model: None} if keep_in_ram else {}),
     )
     assert entry.acquire() == "weights 1"
     assert entry.acquire() == "weights 1"
     leases[0].status = "evicted"
-    assert entry.acquire() == "weights 2"
+    assert entry.acquire() == ("weights 1" if keep_in_ram else "weights 2")
     # The memory is given back first, and the new lease waits for ready weights.
-    assert events == ["prepare", "lease", "ack", "prepare", "lease"]
+    # Weights kept in RAM are not read again.
+    assert events == ["prepare", "lease", "ack", *([] if keep_in_ram else ["prepare"]), "lease"]
     entry.release()

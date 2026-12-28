@@ -98,9 +98,19 @@ def _create_cpu_entry(name):
         if model == MODEL_NAME:
             if threads:
                 torch.set_num_threads(threads)
-            return GigaAMModel.from_pretrained("cpu")
+            loaded = GigaAMModel.from_pretrained("cpu")
+            with tempfile.NamedTemporaryFile(suffix=".wav") as silence:
+                with wave.open(silence, "wb") as audio:
+                    audio.setparams((1, 2, SAMPLE_RATE, 0, "NONE", ""))
+                    audio.writeframes(bytes(2 * SAMPLE_RATE))
+                silence.flush()
+                loaded._model.transcribe(silence.name)  # the first run is slow: not on a request
+            return loaded
+        import numpy
         from faster_whisper import WhisperModel
-        return WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads)
+        loaded = WhisperModel(model, device="cpu", compute_type="int8", cpu_threads=threads)
+        loaded.detect_language(numpy.zeros(SAMPLE_RATE, dtype="float32"))
+        return loaded
     return ResidentModel(load)
 
 

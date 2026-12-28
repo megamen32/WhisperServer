@@ -77,7 +77,9 @@ def cpu_prepared_managed_model(managed_type, *, prepare, promote, discard, **opt
                         # then unloads it, and the weights are prepared below,
                         # before a new lease is asked for.
                         self.touch(active=True)
-                    if getattr(self, "model", None) is None or getattr(self, "current_device", None) != "cuda":
+                    on_gpu = getattr(self, "model", None) is not None and getattr(self, "current_device", None) == "cuda"
+                    # Weights kept in RAM (keep_in_ram) need no second reading.
+                    if not on_gpu and getattr(self, "parked", None) is None:
                         if phase_hook is not None:
                             phase_hook("preparing_cpu")
                         self._prepared_cpu = prepare()
