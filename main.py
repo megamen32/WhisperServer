@@ -139,7 +139,6 @@ METRICS_JSONL_PATH = os.getenv("WHISPER_METRICS_JSONL", "whisper_metrics.jsonl")
 configure_metrics(METRICS_JSONL_PATH)
 
 BROKER_CLIENT_ID = os.getenv("CUDABROKER_CLIENT_ID", "whisper")
-BROKER_TTL_SECONDS = float(os.getenv("CUDABROKER_WHISPER_TTL_SECONDS", "900"))
 BROKER_VRAM_MB = {
     "tiny": 800,
     "base": 1000,
@@ -806,7 +805,6 @@ def _create_model_entry(model_name: str):
             vram_mb=_broker_vram_mb(model_name),
             gpu_priority=MODEL_PRIORITY.get(model_name, 0),
             cpu_capable=_broker_cpu_capable(model_name),
-            ttl_seconds=BROKER_TTL_SECONDS,
             cpu_fallback=(
                 lambda mn=model_name: _load_model(mn, device="cpu", compute_type="int8")
             ) if _broker_cpu_capable(model_name) else None,
@@ -931,7 +929,6 @@ def _create_diarization_entry(*, cancel_check=None, phase_hook=None):
             vram_mb=DIARIZATION_VRAM_MB,
             gpu_priority=MODEL_PRIORITY.get("gigaam-v3", 10) + 1,
             cpu_capable=False,
-            ttl_seconds=900,
             client_id=BROKER_CLIENT_ID,
         )
         entry._whisper_prepared_diarizer = prepared
@@ -1866,13 +1863,16 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
             current_unit = 'finalizing'
             execution_phase('preparing')
             check_cancel()
+            standby_model = getattr(model, 'standby_model', None)
+            if standby_model:
+                model_substituted, substitution_reason = True, 'model_loading'
             result = {
                 "text": " ".join([s["text"] for s in all_segments]),
                 "segments": all_segments,
                 "language": info.language,
                 "language_probability": info.language_probability,
                 "requested_model": public_requested_model,
-                "served_model": model_name,
+                "served_model": standby_model or model_name,
                 "model_substituted": model_substituted,
                 "substitution_reason": substitution_reason,
             }
@@ -1900,7 +1900,8 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                 result["diarization_model"] = "pyannote/speaker-diarization-community-1"
                 result["diarization_device"] = diarization_device or ("cuda" if torch.cuda.is_available() else "cpu")
 
-            if cache_key:
+            # A standby's text is an answer for now, not the one to keep.
+            if cache_key and not standby_model:
                 transcription_cache.set(cache_key, result, expire=CACHE_TTL)
 
             terminal_payload = {

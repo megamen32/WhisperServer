@@ -80,15 +80,3 @@ def test_warm_reports_a_card_it_could_not_get(client, monkeypatch):
 
     monkeypatch.setattr(FakeBroker, "acquire", refuse)
     assert client.post("/v1/warm", json={"models": ["large-v3"]}).status_code == 503
-
-
-def test_idle_release_waits_for_the_hold(client):
-    if not hasattr(provider, "_release_idle_gigaam"):
-        pytest.skip("this version leaves idle unloading to the broker")
-    client.post("/v1/warm", json={"models": ["gigaam-v3"]})
-    provider.state.gigaam_last_used = time.monotonic() - provider.TTL_SECONDS - 1
-    provider._release_idle_gigaam()
-    assert provider.state.entry.current_device == "cuda"
-    provider.state.entry.held_until = 0
-    provider._release_idle_gigaam()
-    assert provider.state.entry.current_device == "unloaded"

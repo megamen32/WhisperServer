@@ -267,7 +267,7 @@ def test_broker_reservation_matches_main(runtime):
     assert kwargs["model_id"] == "whisper-gigaam-v3"
     assert kwargs["client_id"] == "gigaam-provider"
     assert kwargs["vram_mb"] == 2000
-    assert kwargs["ttl_seconds"] == 120.0
+    assert "ttl_seconds" not in kwargs
     assert kwargs["cpu_capable"] is True
     assert kwargs["gpu_priority"] == 10
 
@@ -332,18 +332,6 @@ def test_mesh_worker_rejects_wrong_model_bad_payload_and_oversize(runtime, monke
             "model":"gigaam-v3","audio_base64":base64.b64encode(b"x"*(provider.MAX_UPLOAD_BYTES+1)).decode()
         }).status_code == 413
         assert runtime.broker.events == []
-
-
-def test_idle_gigaam_releases_then_reacquires(runtime, monkeypatch):
-    with TestClient(provider.app) as client:
-        assert post(client).status_code == 200
-        assert runtime.broker.events.count("acquire") == 1
-        monkeypatch.setattr(provider.state, "gigaam_last_used", provider.time.monotonic() - provider.TTL_SECONDS - 1)
-        provider._release_idle_gigaam()
-        assert runtime.broker.events.count("release") == 1
-        assert runtime.broker.instances[0].model is None
-        assert post(client).status_code == 200
-        assert runtime.broker.events.count("acquire") == 2
 
 
 def test_mesh_worker_forbids_cpu_fallback_and_legacy_multipart(runtime, monkeypatch):

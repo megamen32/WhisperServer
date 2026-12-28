@@ -31,7 +31,7 @@ concurrency = 1
 idle_unload_s = 120
 startup_s = 300
 invoke = { kind = "http", port = 9000, path = "/mesh/gigaam", health_path = "/health", args = ["mesh-provider", "--port", "9000"] }
-env = { WHISPER_MESH_GIGAAM_WORKER = "1", CUDABROKER_REQUIRED = "1", CUDABROKER_URL = "<existing-private-broker-url>", GIGAAM_PROVIDER_TTL_SECONDS = "120" }
+env = { WHISPER_MESH_GIGAAM_WORKER = "1", CUDABROKER_REQUIRED = "1", CUDABROKER_URL = "<existing-private-broker-url>" }
 ```
 
 The job runtime must retain its existing roster peer admission and private
@@ -65,9 +65,18 @@ curl -X POST http://127.0.0.1:17654/v1/warm \
 
 It answers once the models have run on a short silence, so wait for the answer
 before you dial. Until the hold ends no other model can push them off the card;
-after it the usual idle time starts. Repeat the request to extend the hold (at
+after it one can, when it needs the room. Repeat the request to extend the hold (at
 most 900 s ahead), for example every minute during a call.
 
 Calls send `whisper-1`; which model answers it depends on
 `OPENAI_DEFAULT_MODEL`, so hold that one for the whole call. While `large-v3`
 is held, Gemma does not fit next to it on a 12 GB card and waits.
+
+## Standby while large-v3 loads
+
+The provider reads the shared model settings from `MESHCOMPUTE_MODELS`; the file
+in use is `deploy/models.json`. A request for `large-v3` waits one second for the
+card and is then answered by a loaded CPU model: `gigaam-v3-cpu` for Russian,
+a small Whisper for other languages. `large-v3` goes on loading. Requests with
+word timestamps wait for `large-v3`. The answer names the model in
+`served_model`, has `model_substituted: true`, and is not stored in the cache.

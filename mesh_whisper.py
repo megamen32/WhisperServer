@@ -108,6 +108,8 @@ class RemoteWhisperModel:
     # The web preview/chunk-plan paths stay on local models; the mesh serves
     # whole jobs through the standard transcribe contract only.
     supports_audio_chunks = False
+    # The CPU model that answered a part of this job while large-v3 was loading.
+    standby_model = None
 
     def __init__(self, client):
         self._client = client
@@ -154,8 +156,11 @@ class RemoteWhisperModel:
             close = getattr(events, 'close', None)
             if close is not None:
                 close()
-        if not done or done.get("served_model") != MESH_WHISPER_MODEL:
-            raise RuntimeError("Incomplete transcription or wrong model")
+        served = (done or {}).get("served_model")
+        if served != MESH_WHISPER_MODEL:
+            if not served or done.get("requested_model") != MESH_WHISPER_MODEL:
+                raise RuntimeError("Incomplete transcription or wrong model")
+            self.standby_model = served
         if text != str(done.get("text") or ""):
             raise RuntimeError("Incomplete transcription or wrong model")
     def _decode_chunk_events(self, chunk_path, language, vad_filter, options, check_cancel=None):
