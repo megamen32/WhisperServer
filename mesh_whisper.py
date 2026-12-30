@@ -21,11 +21,15 @@ import math
 import queue
 import threading
 from types import SimpleNamespace
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterable
 from uuid import uuid4
 
 from transcription_types import ParakeetInfo, ParakeetSegment, ParakeetWord
+
+# Emitted only after the provider's final event has been validated and its stream closed.
+CHUNK_COMPLETE = object()
 
 MESH_WHISPER_MODEL = "large-v3"
 MESH_INPUT_LIMIT_BYTES = 1024 * 1024
@@ -98,6 +102,52 @@ def _stream_events(stream, check_cancel):
         thread.join()
 
 
+def parallel_decode_items(items, *, check_cancel, on_wait, cancelled):
+    """Read ASR alongside diarization, but don't prefetch past a scheduling boundary."""
+    messages = queue.Queue()
+    end = object()
+    resume = threading.Event()
+
+    def consume():
+        try:
+            for item in items:
+                check_cancel()
+                messages.put((item, None))
+                if item is CHUNK_COMPLETE:
+                    resume.wait()
+                    resume.clear()
+                    check_cancel()
+        except BaseException as exc:
+            messages.put((end, exc))
+        else:
+            messages.put((end, None))
+
+    producer = threading.Thread(target=consume, name='mesh-asr')
+    producer.start()
+    complete = False
+    try:
+        while True:
+            check_cancel()
+            on_wait()
+            try:
+                item, error = messages.get(timeout=.05)
+            except queue.Empty:
+                continue
+            if item is end:
+                if error is not None:
+                    raise error
+                complete = True
+                return
+            yield item
+            if item is CHUNK_COMPLETE:
+                resume.set()
+    finally:
+        if not complete:
+            cancelled.set()
+        resume.set()
+        producer.join()
+
+
 class RemoteWhisperModel:
     """WhisperModel contract (transcribe -> (segments, info)) over the mesh SSE API.
 
@@ -105,8 +155,7 @@ class RemoteWhisperModel:
     read here. The client rejects oversized input at the boundary.
     """
 
-    # The web preview/chunk-plan paths stay on local models; the mesh serves
-    # whole jobs through the standard transcribe contract only.
+    # GigaAM's preview/checkpoint API is distinct from Whisper's decode steps.
     supports_audio_chunks = False
     # The CPU model that answered a part of this job while large-v3 was loading.
     standby_model = None
@@ -163,93 +212,84 @@ class RemoteWhisperModel:
             self.standby_model = served
         if text != str(done.get("text") or ""):
             raise RuntimeError("Incomplete transcription or wrong model")
-    def _decode_chunk_events(self, chunk_path, language, vad_filter, options, check_cancel=None):
-        events = list(self._chunk_events(chunk_path, language, vad_filter, options, check_cancel))
-        return [(str(e.get('delta') or ''), float(e.get('start') or 0.0), float(e.get('end') or 0.0), e.get('words', []))
-                for e in events if e['type'] == 'transcript.text.delta'], events[-1]
 
-    def transcribe(self, audio_path: str, *, language: str | None = None,
-                   vad_filter: bool = False, vad_parameters: dict | None = None,
-                   word_timestamps: bool = False, mesh_stream: bool = False,
-                   cancel_check=None, **options: Any) -> tuple[Iterable[ParakeetSegment], ParakeetInfo]:
+    def transcribe_steps(self, audio_path: str, *, language: str | None = None,
+                         vad_filter: bool = False, vad_parameters: dict | None = None,
+                         word_timestamps: bool = False, mesh_stream: bool = False,
+                         cancel_check=None, **options: Any):
+        """Yield timestamped segments and one scheduling boundary per completed WAV."""
+        from gigaam_backend import SAMPLE_RATE, GigaAMChunkPlan
+
         if word_timestamps:
             options['word_timestamps'] = True
-        if mesh_stream and cancel_check is None:
-            cancel_check = lambda: None
-        from gigaam_backend import SAMPLE_RATE, GigaAMChunkPlan
-        def segment(text, start, end, words, offset):
-            return ParakeetSegment(start=offset + start, end=offset + end, text=text.strip(),
-                                   words=tuple(ParakeetWord(start=offset + w['start'], end=offset + w['end'], word=w['word']) for w in words))
         if vad_parameters is not None:
             options['vad_parameters'] = vad_parameters
+        if mesh_stream and cancel_check is None:
+            cancel_check = lambda: None
+        info = SimpleNamespace(language=language or 'unknown', language_probability=1.0 if language else 0.0)
 
-        plan = GigaAMChunkPlan(audio_path, vad_filter=vad_filter, vad_parameters=vad_parameters)
-        chunks = iter(enumerate(plan.chunks))
-        if mesh_stream:
-            info = SimpleNamespace(language=language or 'unknown', language_probability=1.0 if language else 0.0)
-            def stream_segments():
-                found_speech = False
-                try:
-                    for index, (chunk_start, chunk_end) in chunks:
+        def items():
+            plan = GigaAMChunkPlan(audio_path, vad_filter=vad_filter, vad_parameters=vad_parameters,
+                                   cancel_check=cancel_check)
+            found_speech = False
+            try:
+                for index, (chunk_start, _) in enumerate(plan.chunks):
+                    if cancel_check is not None:
                         cancel_check()
-                        chunk_has_speech = False
-                        events = self._chunk_events(plan.write_chunk(index), language, vad_filter, options, cancel_check)
-                        try:
-                            for event in events:
-                                if event['type'] == 'transcript.text.delta':
-                                    text = str(event.get('delta') or '').strip()
-                                    if text:
-                                        chunk_has_speech = True
-                                        yield segment(text, float(event.get('start') or 0.0), float(event.get('end') or 0.0), event.get('words', []) if word_timestamps else [], chunk_start / SAMPLE_RATE)
-                                elif chunk_has_speech and not found_speech:
+                    offset = chunk_start / SAMPLE_RATE
+                    chunk_has_speech = False
+                    events = self._chunk_events(plan.write_chunk(index), language, vad_filter, options, cancel_check)
+                    with closing(events):
+                        for event in events:
+                            if event['type'] == 'transcript.text.done':
+                                if chunk_has_speech and not found_speech:
                                     detected = event.get('language')
-                                    detected = detected.strip() if isinstance(detected, str) else ''
-                                    if not language and detected:
-                                        info.language = detected
+                                    if not language and isinstance(detected, str) and detected.strip():
+                                        info.language = detected.strip()
                                         info.language_probability = event.get('language_probability') or 0.0
                                     found_speech = True
-                        finally:
-                            events.close()
-                finally:
-                    plan.close()
-            return stream_segments(), info
-        first = None
-        try:
-            for index, (chunk_start, chunk_end) in chunks:
-                deltas, metadata = self._decode_chunk_events(plan.write_chunk(index), language, vad_filter, options, cancel_check)
-                if any(text.strip() for text, _, _, _ in deltas):
-                    first = (chunk_start, deltas, metadata)
-                    break
-        except BaseException:
-            plan.close()
-            raise
-        metadata = first[2] if first else {}
-        detected = metadata.get("language")
-        detected = detected.strip() if isinstance(detected, str) else ""
-        info = ParakeetInfo(language=language or detected or "unknown",
-                            language_probability=1.0 if language else (metadata.get("language_probability") or 0.0) if detected else 0.0)
-
-        def decode_segments():
-            try:
-                if first:
-                    chunk_start, deltas, _ = first
-                    for text, start, end, words in deltas:
-                        if text.strip():
-                            yield segment(text, start, end, words if word_timestamps else [], chunk_start / SAMPLE_RATE)
-                for index, (chunk_start, chunk_end) in chunks:
-                    events = self._chunk_events(plan.write_chunk(index), language, vad_filter, options, cancel_check)
-                    for event in events:
-                        if event['type'] != 'transcript.text.delta':
-                            continue
-                        text = str(event.get('delta') or '')
-                        start = float(event.get('start') or 0.0)
-                        end = float(event.get('end') or 0.0)
-                        if text.strip():
-                            yield segment(text, start, end, event.get('words', []) if word_timestamps else [], chunk_start / SAMPLE_RATE)
+                                continue
+                            text = str(event.get('delta') or '').strip()
+                            if text:
+                                chunk_has_speech = True
+                                words = tuple(ParakeetWord(start=offset + w['start'], end=offset + w['end'], word=w['word'])
+                                              for w in (event['words'] if word_timestamps else ()))
+                                yield ParakeetSegment(start=offset + float(event.get('start') or 0.0),
+                                                      end=offset + float(event.get('end') or 0.0),
+                                                      text=text, words=words)
+                    # No further submission occurs until the worker resumes us.
+                    yield CHUNK_COMPLETE
             finally:
                 plan.close()
 
-        return decode_segments(), info
+        return items(), info
+
+    def transcribe(self, audio_path: str, *, mesh_stream: bool = False,
+                   **options: Any) -> tuple[Iterable[ParakeetSegment], ParakeetInfo | SimpleNamespace]:
+        """Keep the ordinary transcribe contract for callers that don't schedule steps."""
+        items, info = self.transcribe_steps(audio_path, mesh_stream=mesh_stream, **options)
+        first = []
+        if not mesh_stream:
+            try:
+                # The synchronous contract knows the language before returning.
+                for item in items:
+                    if item is not CHUNK_COMPLETE:
+                        first.append(item)
+                    elif first:
+                        break
+            except BaseException:
+                items.close()
+                raise
+            info = ParakeetInfo(info.language, info.language_probability)
+
+        def segments():
+            with closing(items):
+                yield from first
+                for item in items:
+                    if item is not CHUNK_COMPLETE:
+                        yield item
+
+        return segments(), info
 
 
 def create_remote_whisper_entry():

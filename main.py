@@ -1231,6 +1231,7 @@ class WorkerStopped(Exception):
 def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_flags=None, execution_state=None):
     from runtime_support import WorkerExecution
     from prepared_audio import PreparedAudioCache
+    from mesh_whisper import CHUNK_COMPLETE, parallel_decode_items
     execution = WorkerExecution(execution_state)
     model_cache = {}
     ready = CooperativeQueue()
@@ -1305,7 +1306,6 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
         cold_load = False
         info = None
         model = None
-        segments = None
         model_session = ExitStack()
         cancelled = False
         terminal_payload = None
@@ -1314,7 +1314,6 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
         parallel_cancel = threading.Event()
         parallel_future = None
         parallel_pool = None
-        parallel_producer = None
         parallel_owner = threading.get_ident()
         placement_group = None
 
@@ -1593,6 +1592,8 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
             if ManagedModel is not None and isinstance(model_entry, ManagedModel):
                 model_entry.touch(active=True)
             inference_started = time.perf_counter()
+            decode_pause = 0.0
+            transcribe_steps = getattr(model, 'transcribe_steps', None)
             all_segments = []
             all_words = []
 
@@ -1616,15 +1617,19 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                 return False
 
             def _decode(current_beam: int):
-                """Decode the whole recording; faster-whisper decodes lazily."""
-                nonlocal provisional
+                """Decode lazily; only a closed remote WAV is a scheduling boundary."""
+                nonlocal provisional, current_unit, decode_pause
                 check_cancel()
                 provisional = False
+                if transcribe_steps is not None:
+                    current_unit = 'asr:0'
                 execution_phase('inference')
                 # A non-streaming web job retains the normal OOM retry.
                 # Clear its previous attempt's partial decode on retry.
                 publish_progress('transcribing', processed_seconds=0.0, reset=True)
-                segments, info = model.transcribe(
+                transcribe = transcribe_steps if transcribe_steps is not None else model.transcribe
+                chunk_index = 0
+                segments, info = transcribe(
                     temp_path,
                     beam_size=current_beam,
                     language=lang,
@@ -1656,80 +1661,59 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                                 response_queue.put(payload)
                     buffered.clear()
 
-                def parallel_segments():
-                    nonlocal parallel_producer
-                    items = thread_queue.Queue()
-                    end = object()
-
-                    def consume():
-                        try:
-                            for item in segments:
-                                check_cancel()
-                                items.put((item, None))
-                        except BaseException as exc:
-                            items.put((end, exc))
-                        else:
-                            items.put((end, None))
-                        finally:
-                            close = getattr(segments, 'close', None)
-                            if close is not None:
-                                close()
-
-                    producer = threading.Thread(target=consume, name='mesh-asr')
-                    parallel_producer = producer
-                    producer.start()
-                    complete = False
-                    try:
-                        while True:
-                            check_cancel()
-                            if finish_diarization():
-                                flush()
-                            try:
-                                item, error = items.get(timeout=.05)
-                            except thread_queue.Empty:
-                                continue
-                            if item is end:
-                                if error is not None:
-                                    raise error
-                                complete = True
-                                return
-                            yield item
-                    finally:
-                        if not complete:
-                            parallel_cancel.set()
-                        producer.join()
-                        parallel_producer = None
-
-                source = parallel_segments() if parallel_future is not None else segments
-                for segment_index, seg in enumerate(source, 1):
-                    check_cancel()
-                    execution.advance(progress=segment_index)
-                    if ManagedModel is not None and isinstance(model_entry, ManagedModel):
-                        model_entry.touch(active=True)
-                    seg_text = (seg.text or "").strip()
-                    if not seg_text:
-                        logger.info("%s skipped empty/VAD-only segment %.2f-%.2f", model_name, seg.start, seg.end)
-                        continue
-                    seg_data = {
-                        "start": seg.start,
-                        "end": seg.end,
-                        "text": seg_text,
-                        "avg_logprob": getattr(seg, "avg_logprob", None),
-                        "no_speech_prob": getattr(seg, "no_speech_prob", None),
-                        "compression_ratio": getattr(seg, "compression_ratio", None),
-                    }
-                    logger.info("%s processed segment %.2f-%.2f (%d characters)", model_name, seg.start, seg.end, len(seg_text))
-                    if (request.get("words", False) or diarize) and getattr(seg, "words", None):
-                        words = [
-                            {"start": w.start, "end": w.end, "word": w.word}
-                            for w in seg.words
-                        ]
-                    else:
-                        words = []
-
-                    buffered.append((seg_data, words))
+                def flush_when_diarized():
                     if finish_diarization():
                         flush()
+
+                with ExitStack() as decode_scope:
+                    close = getattr(segments, 'close', None)
+                    if close is not None:
+                        decode_scope.callback(close)
+                    source = segments
+                    if parallel_future is not None:
+                        source = parallel_decode_items(segments, check_cancel=check_cancel,
+                                                       on_wait=flush_when_diarized, cancelled=parallel_cancel)
+                        decode_scope.callback(source.close)
+                    segment_index = 0
+                    for seg in source:
+                        check_cancel()
+                        if seg is CHUNK_COMPLETE:
+                            paused_at = time.perf_counter()
+                            yield
+                            decode_pause += time.perf_counter() - paused_at
+                            check_cancel()
+                            chunk_index += 1
+                            current_unit = f'asr:{chunk_index}'
+                            execution_phase('inference')
+                            continue
+                        segment_index += 1
+                        execution.advance(progress=segment_index)
+                        if ManagedModel is not None and isinstance(model_entry, ManagedModel):
+                            model_entry.touch(active=True)
+                        seg_text = (seg.text or "").strip()
+                        if not seg_text:
+                            logger.info("%s skipped empty/VAD-only segment %.2f-%.2f", model_name, seg.start, seg.end)
+                            continue
+                        seg_data = {
+                            "start": seg.start,
+                            "end": seg.end,
+                            "text": seg_text,
+                            "avg_logprob": getattr(seg, "avg_logprob", None),
+                            "no_speech_prob": getattr(seg, "no_speech_prob", None),
+                            "compression_ratio": getattr(seg, "compression_ratio", None),
+                        }
+                        logger.info("%s processed segment %.2f-%.2f (%d characters)", model_name, seg.start, seg.end, len(seg_text))
+                        if (request.get("words", False) or diarize) and getattr(seg, "words", None):
+                            words = [
+                                {"start": w.start, "end": w.end, "word": w.word}
+                                for w in seg.words
+                            ]
+                        else:
+                            words = []
+
+                        buffered.append((seg_data, words))
+                        if finish_diarization():
+                            flush()
                 finish_diarization(wait=True)
                 flush()
                 return decoded_segments, decoded_words, info
@@ -1766,7 +1750,9 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                 # result and the bounded ASR units are independently reusable.
                 provisional = False
                 publish_progress('transcribing', processed_seconds=0.0, reset=True)
-                yield
+                # A one-WAV job can finish in this quantum before the long job resumes.
+                if len(chunk_plan.chunks) > 1:
+                    yield
                 for index, (chunk_start, chunk_end) in enumerate(chunk_plan.chunks):
                     current_unit = f'asr:{index}'
                     execution_phase('preparing')
@@ -1830,9 +1816,10 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                         yield
             else:
                 try:
-                    all_segments, all_words, info = _decode(beam_size)
+                    all_segments, all_words, info = yield from _decode(beam_size)
                 except Exception as exc:
-                    if not is_cuda_oom(exc):
+                    # A submitted mesh WAV must never be replayed as a local OOM retry.
+                    if transcribe_steps is not None or not is_cuda_oom(exc):
                         raise
                     logger.warning(
                         "CUDA out of memory during %s inference (beam=%d): %s",
@@ -1846,7 +1833,7 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                         ) from exc
                     release_cached_models(model_cache, keep=model_name)
                     try:
-                        all_segments, all_words, info = _decode(RETRY_BEAM_SIZE)
+                        all_segments, all_words, info = yield from _decode(RETRY_BEAM_SIZE)
                         logger.warning(
                             "Retry with beam=%d succeeded for %s",
                             RETRY_BEAM_SIZE,
@@ -1858,7 +1845,7 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                         raise GpuOutOfMemoryError(
                             "CUDA out of memory: the GPU is occupied by another tenant"
                         ) from retry_exc
-                inference_ms = (time.perf_counter() - inference_started) * 1000
+                inference_ms = (time.perf_counter() - inference_started - decode_pause) * 1000
 
             current_unit = 'finalizing'
             execution_phase('preparing')
@@ -1928,13 +1915,10 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
         finally:
             if parallel_pool is not None:
                 parallel_cancel.set()
-                if parallel_producer is not None:
-                    parallel_producer.join()
                 parallel_pool.shutdown(wait=True, cancel_futures=True)
             # Drop worker-local references before marking the cached
             # model idle so broker eviction can actually free VRAM.
             model = None
-            segments = None
             try:
                 model_session.close()
             except Exception:
