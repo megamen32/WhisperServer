@@ -23,13 +23,16 @@ A JSON file given by the `STT_MCP_CONFIG` environment variable, default
 | key | default | meaning |
 |---|---|---|
 | `base_url` | `https://whisper.bezrabotnyi.com/v1` | OpenAI-compatible engine, ends in `/v1` |
-| `model` | `whisper-1` | model name sent to the engine |
+| `model` | `gigaam-v3` | model for Russian and unnamed language |
+| `other_model` | `whisper-1` | model when another language is named |
 | `key_file` | none | file holding the bearer key; without it no Authorization header is sent |
 | `state_dir` | `~/.local/state/stt-mcp` | job folders live in `state_dir/jobs` |
 | `allow_private_hosts` | `[]` | exact hostnames, or `*.suffix`, that may resolve to private addresses |
 | `file_dirs` | `["/tmp", "~/stt-inbox"]` | local paths are read only from these folders (symlinks resolved) |
 | `max_bytes` | `1500000000` | size limit for a local file or a download |
-| `chunk_seconds` | `600` | length of each part sent to the engine |
+| `chunk_seconds` | `45` | length of each part; short, because the speech server is shared |
+| `pause_seconds` | `2` | pause between parts, so that others get a turn |
+| `long_parts` | `4` | a recording with this many parts waits for any other long one to finish |
 | `request_timeout` | `900` | seconds per engine request and per download |
 | `keep_days` | `7` | job folders older than this are removed when a new job starts |
 
@@ -47,7 +50,7 @@ variables are ignored. A `text/html` answer is refused.
 
 ## Running
 
-Start it from an MCP client as `python3 /tmp/stt-mcp/server.py`. The server logs only to
+Start it from an MCP client as `python3 <checkout>/stt_mcp/server.py`. The server logs only to
 stderr.
 
 ## Tests

@@ -77,7 +77,9 @@ def split_args(input_path: str, out_pattern: str, chunk_seconds: int) -> List[st
 
 
 def list_parts(names: Iterable[str]) -> List[str]:
-    return sorted(name for name in names if PART_RE.fullmatch(name))
+    return sorted(
+        (name for name in names if PART_RE.fullmatch(name)), key=lambda name: int(name[5:-4])
+    )
 
 
 def split_audio(input_path: str, out_dir: str, chunk_seconds: int) -> None:

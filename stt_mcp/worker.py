@@ -3,6 +3,7 @@ appends the text, and records the state in job.json. Its stdio is detached."""
 from __future__ import annotations
 
 import os
+import time
 
 import audio
 import engine
@@ -31,7 +32,12 @@ def _obtain_audio(folder: str, job: dict, settings: dict) -> str:
     )
     if problem:
         raise JobError(problem)
-    return real
+    copied = os.path.join(folder, store.SOURCE_NAME)
+    try:
+        store.copy_checked(real, copied)
+    except OSError as exc:
+        raise JobError("cannot read the local file") from exc
+    return copied
 
 
 def _work(folder: str, job: dict, settings: dict) -> None:
@@ -40,8 +46,21 @@ def _work(folder: str, job: dict, settings: dict) -> None:
     audio.split_audio(path, folder, settings["chunk_seconds"])
     parts = store.list_parts(folder)
     key = engine.read_key(settings["key_file"])
+    if len(parts) < settings["long_parts"]:
+        _send_parts(folder, job, settings, parts, key)
+        return
+    lock = os.path.join(settings["state_dir"], "long.lock")
+    store.update_job(folder, progress="waiting for another long recording")
+    with store.long_job_lock(lock):
+        _send_parts(folder, job, settings, parts, key)
+
+
+def _send_parts(folder: str, job: dict, settings: dict, parts: list, key) -> None:
+    """Sends the parts one by one, with a pause so that other callers get a turn."""
     store.update_job(folder, progress=progress_text(0, len(parts)))
     for done, part in enumerate(parts, start=1):
+        if done > 1:
+            time.sleep(settings["pause_seconds"])
         text = engine.transcribe_part(settings, store.read_bytes(part), job.get("language"), key)
         store.append_transcript(folder, text)
         store.update_job(folder, progress=progress_text(done, len(parts)))
@@ -53,9 +72,16 @@ def run(folder: str) -> None:
         job = store.read_job(folder)
     except (OSError, ValueError):
         return
-    store.update_job(folder, status="running", pid=os.getpid(), progress="starting")
+    store.update_job(
+        folder,
+        status="running",
+        pid=os.getpid(),
+        pid_started=store.process_started(os.getpid()),
+        progress="starting",
+    )
     try:
         _work(folder, job, settings)
+        store.remove_work_files(folder)
         store.update_job(folder, status="done")
     except JobError as exc:
         store.update_job(folder, status="failed", error=str(exc))

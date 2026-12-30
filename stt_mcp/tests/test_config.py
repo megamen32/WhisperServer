@@ -9,9 +9,9 @@ class ConfigTests(unittest.TestCase):
     def test_defaults_when_no_overrides(self):
         cfg = config.merge_config(config.DEFAULTS, {}, HOME)
         self.assertEqual(cfg["base_url"], "https://whisper.bezrabotnyi.com/v1")
-        self.assertEqual(cfg["model"], "whisper-1")
+        self.assertEqual(cfg["model"], "gigaam-v3")
         self.assertEqual(cfg["max_bytes"], 1_500_000_000)
-        self.assertEqual(cfg["chunk_seconds"], 600)
+        self.assertEqual(cfg["chunk_seconds"], 45)
         self.assertEqual(cfg["request_timeout"], 900)
         self.assertEqual(cfg["keep_days"], 7)
         self.assertEqual(cfg["allow_private_hosts"], [])

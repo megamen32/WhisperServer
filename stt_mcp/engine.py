@@ -26,6 +26,13 @@ def endpoint_path(base_url: str) -> str:
     return urlsplit(base_url).path.rstrip("/") + "/audio/transcriptions"
 
 
+def model_for(settings: dict, language: Optional[str]) -> str:
+    """The default model knows Russian; other named languages go to other_model."""
+    if language and not language.lower().startswith("ru"):
+        return settings["other_model"]
+    return settings["model"]
+
+
 def request_fields(model: str, language: Optional[str]) -> List[Tuple[str, str]]:
     fields = [("model", model), ("response_format", "json")]
     if language:
@@ -81,6 +88,18 @@ def read_key(path: Optional[str]) -> Optional[str]:
     return content.strip()
 
 
+def _read_reply(resp, deadline: float) -> bytes:
+    """Effect: reads the whole reply, but never past the deadline."""
+    chunks = []
+    while True:
+        chunk = resp.read1(65536)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        if time.monotonic() > deadline:
+            raise EngineError("engine reply took too long", True)
+
+
 def _send_once(base_url: str, body: bytes, headers: dict, timeout: int) -> bytes:
     parts = urlsplit(base_url)
     if parts.scheme == "https":
@@ -92,7 +111,7 @@ def _send_once(base_url: str, body: bytes, headers: dict, timeout: int) -> bytes
     try:
         conn.request("POST", endpoint_path(base_url), body=body, headers=headers)
         resp = conn.getresponse()
-        raw = resp.read()
+        raw = _read_reply(resp, time.monotonic() + timeout)
         problem = status_problem(resp.status)
         if problem is not None:
             raise problem
@@ -118,7 +137,7 @@ def transcribe_part(
     boundary = uuid.uuid4().hex
     body = build_body(
         boundary,
-        request_fields(settings["model"], language),
+        request_fields(model_for(settings, language), language),
         "part.mp3",
         "audio/mpeg",
         data,

@@ -70,9 +70,9 @@ def call_tool(env: tools.Env, name: str, arguments: dict) -> dict:
 def handle_line(env: tools.Env, line: str):
     try:
         message = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return rpc.error_response(None, rpc.PARSE_ERROR, "parse error")
-    return rpc.dispatch(message, lambda n, a: call_tool(env, n, a), schemas.TOOL_SCHEMAS)
+    return rpc.dispatch(message, lambda n, a: call_tool(env, n, a), schemas.tool_schemas(env.settings["file_dirs"]))
 
 
 def serve(env: tools.Env) -> None:

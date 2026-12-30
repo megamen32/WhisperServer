@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import socket
 import ssl
+import time
 from typing import Optional, Sequence, Tuple
 
 from jobs import JobError
@@ -38,6 +39,16 @@ def response_problem(
             return None
         if declared > max_bytes:
             return TOO_LARGE_MESSAGE
+    return None
+
+
+def length_problem(content_length: Optional[str], received: int) -> Optional[str]:
+    try:
+        declared = int(content_length) if content_length is not None else None
+    except ValueError:
+        return None
+    if declared is not None and received < declared:
+        return "download was cut off; try again"
     return None
 
 
@@ -91,17 +102,23 @@ def _open(target: HttpTarget, addresses: Sequence[str], timeout: float):
     return conn, conn.getresponse()
 
 
-def _save_body(resp, dest: str, max_bytes: int) -> None:
+def _save_body(resp, dest: str, max_bytes: int, deadline: float) -> None:
+    declared = resp.getheader("Content-Length")
     total = 0
     with open(dest, "wb") as out:
         while True:
-            chunk = resp.read(CHUNK_BYTES)
+            chunk = resp.read1(CHUNK_BYTES)
             if not chunk:
-                return
+                break
+            if time.monotonic() > deadline:
+                raise JobError("download took too long")
             total += len(chunk)
             if total > max_bytes:
                 raise JobError(TOO_LARGE_MESSAGE)
             out.write(chunk)
+    problem = length_problem(declared, total)
+    if problem:
+        raise JobError(problem)
 
 
 def download(
@@ -135,7 +152,7 @@ def download(
             )
             if problem:
                 raise JobError(problem)
-            _save_body(resp, dest, max_bytes)
+            _save_body(resp, dest, max_bytes, time.monotonic() + timeout)
             return
         except (OSError, http.client.HTTPException) as exc:
             raise JobError("download failed: connection error") from exc

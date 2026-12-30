@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ipaddress
 from typing import Iterable, NamedTuple, Optional, Sequence
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 HTTP_SCHEMES = ("http", "https")
 DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -36,6 +36,8 @@ def is_public_address(text: str) -> bool:
     except ValueError:
         return False
     if ip.version == 4 and ip in _SHARED_NET:
+        return False
+    if getattr(ip, "is_site_local", False):
         return False
     return bool(ip.is_global) and not ip.is_multicast
 
@@ -88,6 +90,7 @@ def parse_http_url(url: str) -> HttpTarget:
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
+    path = quote(path, safe="/?#[]@!$&'()*+,;=:%-._~")
     return HttpTarget(scheme, host, port or DEFAULT_PORTS[scheme], path)
 
 

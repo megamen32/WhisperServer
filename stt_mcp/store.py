@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import glob
 import json
+import contextlib
+import fcntl
 import os
 import shutil
 import stat
@@ -114,6 +116,46 @@ def remove_work_files(folder: str) -> None:
             pass
 
 
+def _try_lock(handle) -> bool:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def lock_is_free(path: str) -> bool:
+    with open(path, "a") as handle:
+        return _try_lock(handle)
+
+
+@contextlib.contextmanager
+def long_job_lock(path: str):
+    """Effect: holds the one place for a long recording; waits for it."""
+    with open(path, "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield True
+
+
+def copy_checked(path: str, dest: str) -> None:
+    """Effect: copies the very file that was checked; a symlink swapped in is refused."""
+    handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(handle, "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise OSError("not a regular file")
+        with open(dest, "wb") as out:
+            shutil.copyfileobj(source, out)
+
+
+def process_started(pid: int) -> Optional[str]:
+    """Effect: the kernel's start time of a process, so a reused pid is not mistaken."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            return handle.read().rsplit(b")", 1)[1].split()[19].decode()
+    except (OSError, IndexError):
+        return None
+
+
 def pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -128,6 +170,9 @@ def worker_alive(job: dict, now: float) -> bool:
     pid = job.get("pid")
     if pid is None:
         return in_start_grace(job, now)
+    started = job.get("pid_started")
+    if started is not None and process_started(int(pid)) != started:
+        return False
     return pid_alive(int(pid))
 
 

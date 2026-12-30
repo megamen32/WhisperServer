@@ -5,7 +5,7 @@ from jobs import JobError
 
 SETTINGS = {
     "base_url": "http://127.0.0.1:9/v1",
-    "model": "whisper-1",
+    "model": "whisper-1", "other_model": "whisper-1",
     "request_timeout": 5,
 }
 

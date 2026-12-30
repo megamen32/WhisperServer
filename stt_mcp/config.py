@@ -10,19 +10,23 @@ DEFAULT_CONFIG_RELPATH = os.path.join(".config", "stt-mcp", "config.json")
 
 DEFAULTS: dict = {
     "base_url": "https://whisper.bezrabotnyi.com/v1",
-    "model": "whisper-1",
+    "model": "gigaam-v3",
+    "other_model": "whisper-1",
     "key_file": None,
     "state_dir": "~/.local/state/stt-mcp",
     "allow_private_hosts": [],
     "file_dirs": ["/tmp", "~/stt-inbox"],
     "max_bytes": 1_500_000_000,
-    "chunk_seconds": 600,
+    "chunk_seconds": 45,
+    "pause_seconds": 2,
+    "long_parts": 4,
     "request_timeout": 900,
     "keep_days": 7,
 }
 
-_INT_MINIMUM = {"max_bytes": 1, "chunk_seconds": 1, "request_timeout": 1, "keep_days": 0}
-_TEXT_KEYS = ("base_url", "model", "state_dir")
+_INT_MINIMUM = {"max_bytes": 1, "chunk_seconds": 1, "request_timeout": 1, "keep_days": 0, "pause_seconds": 0, "long_parts": 1}
+_TEXT_KEYS = ("base_url", "model", "other_model", "state_dir")
+_LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 
 class ConfigError(ValueError):
@@ -67,6 +71,8 @@ def _validate(cfg: Mapping[str, Any]) -> None:
     key_file = cfg["key_file"]
     if key_file is not None and (not isinstance(key_file, str) or not key_file):
         raise ConfigError("key_file must be a path string or null")
+    if key_file is not None and url.scheme == "http" and url.hostname not in _LOOPBACK:
+        raise ConfigError("base_url must be https when a key is sent to another host")
     hosts = cfg["allow_private_hosts"]
     if not isinstance(hosts, list) or not all(isinstance(h, str) for h in hosts):
         raise ConfigError("allow_private_hosts must be a list of strings")
