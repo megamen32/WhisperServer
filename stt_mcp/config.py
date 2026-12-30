@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from typing import Any, Mapping, Optional
+from urllib.parse import urlsplit
 
 DEFAULT_CONFIG_RELPATH = os.path.join(".config", "stt-mcp", "config.json")
 
@@ -56,6 +57,13 @@ def _validate(cfg: Mapping[str, Any]) -> None:
             raise ConfigError(f"{key} must be a non-empty string")
     if not cfg["base_url"].startswith(("http://", "https://")):
         raise ConfigError("base_url must start with http:// or https://")
+    try:
+        url = urlsplit(cfg["base_url"])
+        url.port  # raises ValueError on a bad port
+    except ValueError as exc:
+        raise ConfigError("base_url has a bad address") from exc
+    if not url.hostname:
+        raise ConfigError("base_url must name a host")
     key_file = cfg["key_file"]
     if key_file is not None and (not isinstance(key_file, str) or not key_file):
         raise ConfigError("key_file must be a path string or null")

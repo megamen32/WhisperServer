@@ -9,7 +9,13 @@ import stat
 from typing import Optional, Tuple
 
 import audio
-from jobs import expired_job_ids, in_start_grace, valid_job_id
+from jobs import (
+    effective_status,
+    expired_job_ids,
+    in_start_grace,
+    is_terminal,
+    valid_job_id,
+)
 
 SOURCE_NAME = "source.bin"
 JOB_FILE = "job.json"
@@ -125,6 +131,16 @@ def worker_alive(job: dict, now: float) -> bool:
     return pid_alive(int(pid))
 
 
+def job_active(folder: str, now: float) -> bool:
+    """Effect: True while a queued or running job still has its worker."""
+    try:
+        job = read_job(folder)
+    except (OSError, ValueError):
+        return False
+    status, _ = effective_status(job, worker_alive(job, now))
+    return not is_terminal(status)
+
+
 def prune_expired(root: str, now: float, keep_days: int) -> None:
     """Removes job folders older than keep_days (by folder mtime)."""
     if not os.path.isdir(root):
@@ -135,4 +151,6 @@ def prune_expired(root: str, now: float, keep_days: int) -> None:
             if entry.is_dir(follow_symlinks=False) and valid_job_id(entry.name):
                 entries.append((entry.name, entry.stat(follow_symlinks=False).st_mtime))
     for name in expired_job_ids(entries, now, keep_days):
-        shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+        folder = os.path.join(root, name)
+        if not job_active(folder, now):
+            shutil.rmtree(folder, ignore_errors=True)
