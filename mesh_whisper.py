@@ -20,16 +20,31 @@ import os
 import math
 import queue
 import threading
+import time
 from types import SimpleNamespace
 from contextlib import closing
+from dataclasses import dataclass
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from uuid import uuid4
 
 from transcription_types import ParakeetInfo, ParakeetSegment, ParakeetWord
 
 # Emitted only after the provider's final event has been validated and its stream closed.
 CHUNK_COMPLETE = object()
+
+
+@dataclass(frozen=True)
+class ProviderWait:
+    ready: Callable[[], bool]
+    in_flight: bool = False
+
+
+def provider_wait(ready, *, in_flight=False):
+    # Revisit a quiet stream or occupied slot to observe cancellation, too.
+    poll_at = time.monotonic() + .05
+    return ProviderWait(lambda: ready() or time.monotonic() >= poll_at, in_flight)
+
 
 MESH_WHISPER_MODEL = "large-v3"
 MESH_INPUT_LIMIT_BYTES = 1024 * 1024
@@ -55,7 +70,7 @@ def _collect_events(stream):
     with ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(asyncio.run, collect()).result()
 
-def _stream_events(stream, check_cancel):
+def _stream_events(stream, check_cancel, *, cooperative=False):
     check_cancel()
     events = queue.Queue()
     ready = threading.Event()
@@ -85,8 +100,10 @@ def _stream_events(stream, check_cancel):
         while True:
             check_cancel()
             try:
-                event, error = events.get(timeout=.05)
+                event, error = events.get(timeout=0 if cooperative else .05)
             except queue.Empty:
+                if cooperative:
+                    yield provider_wait(lambda: not events.empty(), in_flight=True)
                 continue
             if error is not None:
                 raise error
@@ -102,50 +119,12 @@ def _stream_events(stream, check_cancel):
         thread.join()
 
 
-def parallel_decode_items(items, *, check_cancel, on_wait, cancelled):
-    """Read ASR alongside diarization, but don't prefetch past a scheduling boundary."""
-    messages = queue.Queue()
-    end = object()
-    resume = threading.Event()
-
-    def consume():
-        try:
-            for item in items:
-                check_cancel()
-                messages.put((item, None))
-                if item is CHUNK_COMPLETE:
-                    resume.wait()
-                    resume.clear()
-                    check_cancel()
-        except BaseException as exc:
-            messages.put((end, exc))
-        else:
-            messages.put((end, None))
-
-    producer = threading.Thread(target=consume, name='mesh-asr')
-    producer.start()
-    complete = False
-    try:
-        while True:
-            check_cancel()
-            on_wait()
-            try:
-                item, error = messages.get(timeout=.05)
-            except queue.Empty:
-                continue
-            if item is end:
-                if error is not None:
-                    raise error
-                complete = True
-                return
-            yield item
-            if item is CHUNK_COMPLETE:
-                resume.set()
-    finally:
-        if not complete:
-            cancelled.set()
-        resume.set()
-        producer.join()
+def _wait_for_slot(slot, check_cancel):
+    while slot is not None:
+        check_cancel()
+        if slot.acquire(blocking=False):
+            return
+        yield provider_wait(lambda: not slot.locked())
 
 
 class RemoteWhisperModel:
@@ -163,7 +142,8 @@ class RemoteWhisperModel:
     def __init__(self, client):
         self._client = client
 
-    def _chunk_events(self, chunk_path: str, language: str | None, vad_filter: bool, options: dict, check_cancel=None):
+    def _chunk_events(self, chunk_path: str, language: str | None, vad_filter: bool, options: dict,
+                      check_cancel=None, *, cooperative=False):
         from compute_client import Audio, StreamAudio
 
         with open(chunk_path, "rb") as handle:
@@ -176,9 +156,13 @@ class RemoteWhisperModel:
         stream = self._client.transcribe_stream(
             StreamAudio(audio, language, vad_filter=bool(vad_filter), cache=False, options=options,
                         placement_group=group))
-        events = _stream_events(stream, check_cancel) if check_cancel is not None else _collect_events(stream)
+        events = (_stream_events(stream, check_cancel, cooperative=cooperative)
+                  if check_cancel is not None else _collect_events(stream))
         try:
             for event in events:
+                if isinstance(event, ProviderWait):
+                    yield event
+                    continue
                 if done is not None:
                     raise RuntimeError("Unexpected event after transcription completed")
                 kind = event.get("type")
@@ -216,15 +200,15 @@ class RemoteWhisperModel:
     def transcribe_steps(self, audio_path: str, *, language: str | None = None,
                          vad_filter: bool = False, vad_parameters: dict | None = None,
                          word_timestamps: bool = False, mesh_stream: bool = False,
-                         cancel_check=None, **options: Any):
-        """Yield timestamped segments and one scheduling boundary per completed WAV."""
+                         cancel_check=None, provider_slot=None, **options: Any):
+        """Yield segments, cooperative waits, and one boundary per completed WAV."""
         from gigaam_backend import SAMPLE_RATE, GigaAMChunkPlan
 
         if word_timestamps:
             options['word_timestamps'] = True
         if vad_parameters is not None:
             options['vad_parameters'] = vad_parameters
-        if mesh_stream and cancel_check is None:
+        if (mesh_stream or provider_slot is not None) and cancel_check is None:
             cancel_check = lambda: None
         info = SimpleNamespace(language=language or 'unknown', language_probability=1.0 if language else 0.0)
 
@@ -238,25 +222,35 @@ class RemoteWhisperModel:
                         cancel_check()
                     offset = chunk_start / SAMPLE_RATE
                     chunk_has_speech = False
-                    events = self._chunk_events(plan.write_chunk(index), language, vad_filter, options, cancel_check)
-                    with closing(events):
-                        for event in events:
-                            if event['type'] == 'transcript.text.done':
-                                if chunk_has_speech and not found_speech:
-                                    detected = event.get('language')
-                                    if not language and isinstance(detected, str) and detected.strip():
-                                        info.language = detected.strip()
-                                        info.language_probability = event.get('language_probability') or 0.0
-                                    found_speech = True
-                                continue
-                            text = str(event.get('delta') or '').strip()
-                            if text:
-                                chunk_has_speech = True
-                                words = tuple(ParakeetWord(start=offset + w['start'], end=offset + w['end'], word=w['word'])
-                                              for w in (event['words'] if word_timestamps else ()))
-                                yield ParakeetSegment(start=offset + float(event.get('start') or 0.0),
-                                                      end=offset + float(event.get('end') or 0.0),
-                                                      text=text, words=words)
+                    # One active Whisper WAV per web worker; GigaAM has its own provider scope.
+                    yield from _wait_for_slot(provider_slot, cancel_check)
+                    try:
+                        events = self._chunk_events(plan.write_chunk(index), language, vad_filter, options,
+                                                    cancel_check, cooperative=provider_slot is not None)
+                        with closing(events):
+                            for event in events:
+                                if isinstance(event, ProviderWait):
+                                    yield event
+                                    continue
+                                if event['type'] == 'transcript.text.done':
+                                    if chunk_has_speech and not found_speech:
+                                        detected = event.get('language')
+                                        if not language and isinstance(detected, str) and detected.strip():
+                                            info.language = detected.strip()
+                                            info.language_probability = event.get('language_probability') or 0.0
+                                        found_speech = True
+                                    continue
+                                text = str(event.get('delta') or '').strip()
+                                if text:
+                                    chunk_has_speech = True
+                                    words = tuple(ParakeetWord(start=offset + w['start'], end=offset + w['end'], word=w['word'])
+                                                  for w in (event['words'] if word_timestamps else ()))
+                                    yield ParakeetSegment(start=offset + float(event.get('start') or 0.0),
+                                                          end=offset + float(event.get('end') or 0.0),
+                                                          text=text, words=words)
+                    finally:
+                        if provider_slot is not None:
+                            provider_slot.release()
                     # No further submission occurs until the worker resumes us.
                     yield CHUNK_COMPLETE
             finally:

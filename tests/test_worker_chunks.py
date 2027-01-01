@@ -36,6 +36,7 @@ def worker_runtime(monkeypatch, tmp_path):
     monkeypatch.setattr(gigaam_backend, "get_speech_timestamps",
                         lambda audio, options: [{"start": 0, "end": len(audio)}])
     monkeypatch.setattr(main, "ManagedModel", None)
+    monkeypatch.setattr(main, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
     monkeypatch.setattr(main, "append_metric", lambda metric: None)
     monkeypatch.setattr(main, "reset_cuda_peak_memory", lambda: None)
     monkeypatch.setattr(main, "peak_vram_mb", lambda: 0)

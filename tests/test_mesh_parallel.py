@@ -8,6 +8,7 @@ import pytest
 
 import main
 import mesh_diarization
+from mesh_whisper import provider_wait
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -115,7 +116,7 @@ def test_stream_flushes_buffer_when_turns_arrive_without_another_segment(worker)
     emitted = threading.Event()
     first = threading.Event()
     class ASR:
-        def transcribe(self, *args, **kwargs):
+        def transcribe_steps(self, *args, **kwargs):
             def segments():
                 first.set()
                 yield SimpleNamespace(start=0., end=1., text='one', words=[])
@@ -124,7 +125,7 @@ def test_stream_flushes_buffer_when_turns_arrive_without_another_segment(worker)
                     kwargs['cancel_check']()
                     if time.monotonic() > deadline:
                         raise RuntimeError('buffer was not flushed')
-                    time.sleep(.01)
+                    yield provider_wait(lambda: False, in_flight=True)
                 emitted.set()
                 yield SimpleNamespace(start=1., end=2., text='two', words=[])
             return segments(), SimpleNamespace(language='en', language_probability=1.)
