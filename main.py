@@ -20,7 +20,7 @@ from markdown_it import MarkdownIt
 import json
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 import logging
 import traceback
@@ -1231,10 +1231,11 @@ class WorkerStopped(Exception):
 def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_flags=None, execution_state=None):
     from runtime_support import WorkerExecution
     from prepared_audio import PreparedAudioCache
-    from mesh_whisper import CHUNK_COMPLETE, parallel_decode_items
+    from mesh_whisper import CHUNK_COMPLETE, ProviderWait, provider_wait
     execution = WorkerExecution(execution_state)
     model_cache = {}
     ready = CooperativeQueue()
+    whisper_provider_slot = threading.Lock()
     from gigaam_backend import cleanup_stale_chunk_plans
     pcm_root = Path(os.getenv('WHISPER_PCM_DIR', str(WEBUI_JOB_DIR / 'pcm')))
     cleanup_stale_chunk_plans(pcm_root)
@@ -1337,8 +1338,12 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                     'provisional': provisional, **extra}})
 
         def execution_phase(phase):
-            execution.enter(request_id, job_key, phase, unit=current_unit,
-                            checkpoint=durable_checkpoint)
+            # Parallel diarization belongs to this request, not the next active quantum.
+            if threading.get_ident() == parallel_owner:
+                execution.enter(request_id, job_key, phase, unit=current_unit,
+                                checkpoint=durable_checkpoint)
+            else:
+                execution.background_phase(request_id, phase)
 
         def borrow_model(scope):
             nonlocal load_ms, cold_load
@@ -1510,7 +1515,11 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                     last_hook = {'time': 0.0, 'step': None}
                     def diarization_progress(step_name, step_artifact=None, file=None, total=None, completed=None):
                         check_cancel()
-                        execution.advance(progress=f'{step_name}:{completed}:{total}')
+                        progress = f'{step_name}:{completed}:{total}'
+                        if threading.get_ident() == parallel_owner:
+                            execution.advance(progress=progress)
+                        else:
+                            execution.background_advance(request_id, progress=progress)
                         now = time.monotonic()
                         if (step_name != last_hook['step'] or now - last_hook['time'] >= .25
                                 or (total is not None and completed == total)):
@@ -1535,6 +1544,9 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                     if parallel_enabled:
                         placement_group = uuid4().hex
                         parallel_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='mesh-diarize')
+                        execution.background_enter(
+                            request_id, job_key, 'diarization', unit=current_unit,
+                            checkpoint=durable_checkpoint)
                         parallel_future = parallel_pool.submit(
                             diarize_audio, temp_path, vad_filter=vad_filter,
                             model_provider=diarization_model_provider, **hooks)
@@ -1597,27 +1609,25 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
             all_segments = []
             all_words = []
 
-            def finish_diarization(wait=False):
+            def finish_diarization():
                 nonlocal speaker_turns, parallel_future, durable_checkpoint
                 if parallel_future is None:
                     return True
-                while wait or parallel_future.done():
-                    check_cancel()
-                    try:
-                        turns = parallel_future.result(timeout=.1 if wait else 0)
-                    except FutureTimeout:
-                        continue
-                    parallel_future = None
-                    speaker_turns = (checkpoint_put(diarization_key, 'turns', {'turns': turns})['turns']
-                                     if diarization_key else turns)
-                    if diarization_key and checkpoint_store is not None:
-                        durable_checkpoint = max(durable_checkpoint, 2)
-                        execution.advance(checkpoint=durable_checkpoint)
-                    return True
-                return False
+                if not parallel_future.done():
+                    return False
+                check_cancel()
+                turns = parallel_future.result()
+                parallel_future = None
+                execution.background_idle(request_id)
+                speaker_turns = (checkpoint_put(diarization_key, 'turns', {'turns': turns})['turns']
+                                 if diarization_key else turns)
+                if diarization_key and checkpoint_store is not None:
+                    durable_checkpoint = max(durable_checkpoint, 2)
+                    execution.advance(checkpoint=durable_checkpoint)
+                return True
 
             def _decode(current_beam: int):
-                """Decode lazily; only a closed remote WAV is a scheduling boundary."""
+                """Give up the worker during provider I/O and after each completed WAV."""
                 nonlocal provisional, current_unit, decode_pause
                 check_cancel()
                 provisional = False
@@ -1643,6 +1653,7 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                     compression_ratio_threshold=WHISPER_COMPRESSION_RATIO_THRESHOLD,
                     **({'mesh_stream': bool(stream), 'cancel_check': check_cancel}
                        if _mesh_whisper_remote(model_name, request) else {}),
+                    **({'provider_slot': whisper_provider_slot} if transcribe_steps is not None else {}),
                 )
                 decoded_segments = []
                 decoded_words = []
@@ -1661,29 +1672,26 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                                 response_queue.put(payload)
                     buffered.clear()
 
-                def flush_when_diarized():
-                    if finish_diarization():
-                        flush()
-
                 with ExitStack() as decode_scope:
                     close = getattr(segments, 'close', None)
                     if close is not None:
                         decode_scope.callback(close)
-                    source = segments
-                    if parallel_future is not None:
-                        source = parallel_decode_items(segments, check_cancel=check_cancel,
-                                                       on_wait=flush_when_diarized, cancelled=parallel_cancel)
-                        decode_scope.callback(source.close)
                     segment_index = 0
-                    for seg in source:
+                    for seg in segments:
                         check_cancel()
-                        if seg is CHUNK_COMPLETE:
+                        wait = seg if isinstance(seg, ProviderWait) else None
+                        if seg is CHUNK_COMPLETE or wait is not None:
+                            if finish_diarization():
+                                flush()
                             paused_at = time.perf_counter()
-                            yield
-                            decode_pause += time.perf_counter() - paused_at
+                            yield wait.ready if wait is not None else None
+                            # The in-flight WAV still runs while we serve other requests.
+                            if wait is None or not wait.in_flight:
+                                decode_pause += time.perf_counter() - paused_at
                             check_cancel()
-                            chunk_index += 1
-                            current_unit = f'asr:{chunk_index}'
+                            if seg is CHUNK_COMPLETE:
+                                chunk_index += 1
+                                current_unit = f'asr:{chunk_index}'
                             execution_phase('inference')
                             continue
                         segment_index += 1
@@ -1714,7 +1722,9 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                         buffered.append((seg_data, words))
                         if finish_diarization():
                             flush()
-                finish_diarization(wait=True)
+                while not finish_diarization():
+                    yield provider_wait(parallel_future.done).ready
+                    check_cancel()
                 flush()
                 return decoded_segments, decoded_words, info
 
@@ -1913,9 +1923,13 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                 error_payload["retryable"] = e.retryable
             terminal_payload = error_payload
         finally:
-            if parallel_pool is not None:
-                parallel_cancel.set()
-                parallel_pool.shutdown(wait=True, cancel_futures=True)
+            try:
+                if parallel_pool is not None:
+                    parallel_cancel.set()
+                    parallel_pool.shutdown(wait=True, cancel_futures=True)
+            finally:
+                # Keep the separate watchdog deadline through blocking pool shutdown.
+                execution.background_idle(request_id)
             # Drop worker-local references before marking the cached
             # model idle so broker eviction can actually free VRAM.
             model = None
@@ -1993,13 +2007,13 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
             if prune is not None:
                 prune()
             admit()
-            if not ready:
+            steps = ready.pop()
+            if steps is None:
                 time.sleep(.05)
                 continue
-            steps = ready.pop()
             finished = False
             try:
-                next(steps)
+                ready_when = next(steps)
             except StopIteration:
                 finished = True
             except Exception:
@@ -2011,7 +2025,7 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
             # runnable continuations retain FIFO order and cannot be starved.
             admit()
             if not finished:
-                ready.add(steps)
+                ready.add(steps, ready_when)
     finally:
         ready.close()
         execution.idle()
@@ -2183,6 +2197,18 @@ def _worker_execution_snapshot():
     return snapshot
 
 
+def _worker_background_snapshots():
+    shared = getattr(app.state, 'worker_execution_state', None)
+    if shared is None:
+        return {}
+    try:
+        snapshots = shared.get('background', {})
+    except (BrokenPipeError, ConnectionError, EOFError, OSError):
+        logger.warning('Worker background execution snapshots unavailable')
+        return {}
+    return snapshots if isinstance(snapshots, dict) else {}
+
+
 def _worker_health():
     process = getattr(app.state, 'model_process', None)
     running = bool(process is not None and process.is_alive())
@@ -2228,7 +2254,10 @@ async def _worker_supervisor(ctx):
         await asyncio.sleep(.2)
         process = app.state.model_process
         if process is not None and process.is_alive():
-            failure = watchdog.observe(_worker_execution_snapshot(), app.state.worker_generation)
+            generation = app.state.worker_generation
+            failure = watchdog.observe(_worker_execution_snapshot(), generation)
+            if failure is None:
+                failure = watchdog.observe_background(_worker_background_snapshots(), generation)
             if failure is not None:
                 stopped_failure = failure
                 app.state.worker_failure_reason = 'phase_timeout'
@@ -2314,7 +2343,9 @@ async def _worker_supervisor(ctx):
         if shared is None:
             shared = app.state.worker_execution_state = {}
         shared['snapshot'] = {'generation': app.state.worker_generation, 'phase': 'idle'}
+        shared['background'] = {}
         watchdog.observe(shared['snapshot'], app.state.worker_generation)
+        watchdog.observe_background({}, app.state.worker_generation)
         stopped_failure = None
         replacement = ctx.Process(target=model_worker, args=(request_queue, response_queue,
                                   app.state.stop_event, app.state.model_usage, app.state.job_cancel_flags, shared))

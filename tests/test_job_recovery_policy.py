@@ -173,6 +173,43 @@ def test_phase_watchdog_ignores_heartbeats_and_old_generation_but_tracks_real_wo
     assert watchdog.view()["phase"] == "idle"
 
 
+def test_background_diarization_keeps_its_deadline_across_idle_quanta():
+    from runtime_support import PhaseWatchdog, WorkerExecution
+
+    now = [0.0]
+    shared = {"snapshot": {"generation": 2, "phase": "idle"}}
+    execution = WorkerExecution(shared)
+    watchdog = PhaseWatchdog({"inference": 10, "diarization": 10}, clock=lambda: now[0])
+
+    execution.background_enter("stuck", ("job", 4), "diarization",
+                               unit="global-diarization")
+    execution.idle()
+    assert watchdog.observe(shared["snapshot"], 2) is None
+    assert watchdog.observe_background(shared["background"], 2) is None
+
+    now[0] = 9
+    execution.background_advance("stuck", "vad:1:2")
+    assert watchdog.observe_background(shared["background"], 2) is None
+    execution.enter("other", ("job", 5), "inference", unit="asr:0")
+    assert watchdog.observe(shared["snapshot"], 2) is None
+
+    now[0] = 18
+    assert watchdog.observe(shared["snapshot"], 2) is None
+    assert watchdog.observe_background(shared["background"], 2) is None
+    now[0] = 19
+    failure = watchdog.observe_background(shared["background"], 2)
+    assert failure["reason"] == "phase_timeout"
+    assert failure["request_id"] == "stuck"
+    assert failure["job_key"] == ["job", 4]
+    assert failure["unit"] == "global-diarization"
+
+    execution.background_idle("stuck")
+    assert watchdog.observe_background(shared["background"], 2) is None
+    execution.idle()
+    assert watchdog.observe(shared["snapshot"], 2) is None
+    assert watchdog.view()["phase"] == "idle"
+
+
 def test_phase_budgets_allow_cold_cpu_load_and_long_diarization():
     from runtime_support import PhaseWatchdog, WorkerExecution
     now = [0.0]

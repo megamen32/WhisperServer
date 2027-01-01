@@ -105,15 +105,18 @@ class CooperativeQueue:
     def __init__(self):
         self.ready = deque()
 
-    def add(self, steps):
-        self.ready.append(steps)
-
-    def __bool__(self):
-        return bool(self.ready)
+    def add(self, steps, ready_when=None):
+        self.ready.append((steps, ready_when))
 
     def pop(self):
-        return self.ready.popleft()
+        for _ in range(len(self.ready)):
+            steps, ready_when = self.ready.popleft()
+            if ready_when is None or ready_when():
+                return steps
+            self.add(steps, ready_when)
+        return None
 
     def close(self):
         while self.ready:
-            self.ready.popleft().close()
+            steps, _ = self.ready.popleft()
+            steps.close()

@@ -7,6 +7,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import threading
 import time
 
 logger = logging.getLogger(__name__)
@@ -82,7 +83,7 @@ PHASE_TIMEOUTS = {
 
 
 class WorkerExecution:
-    """Publish one synchronous snapshot before entering crash-prone native code.
+    """Publish active quanta and independent work that outlives a quantum.
 
     Queue.put uses a feeder thread and can lose the final active-task marker on
     a crash. A Manager dict assignment returns only after the snapshot is stored.
@@ -94,6 +95,10 @@ class WorkerExecution:
         initial = shared.get("snapshot", {}) if shared is not None else {}
         self.generation = initial.get("generation", 0)
         self.snapshot = {"generation": self.generation, "phase": "idle"}
+        self._background = {}
+        self._background_lock = threading.Lock()
+        if self.shared is not None:
+            self.shared["background"] = {}
 
     def _publish(self, snapshot):
         self.snapshot = snapshot
@@ -129,12 +134,61 @@ class WorkerExecution:
         if snapshot != self.snapshot:
             self._publish(snapshot)
 
+    def _publish_background(self):
+        if self.shared is not None:
+            self.shared["background"] = {
+                request_id: dict(snapshot) for request_id, snapshot in self._background.items()
+            }
+
+    def background_enter(self, request_id, job_key, phase, *, unit=None,
+                         progress=None, checkpoint=None):
+        if phase not in PHASE_TIMEOUTS:
+            raise ValueError(f"Unknown worker phase: {phase}")
+        snapshot = {
+            "generation": self.generation, "request_id": request_id,
+            "job_key": list(job_key) if job_key is not None else None,
+            "phase": phase, "unit": str(unit) if unit is not None else None,
+            "progress": progress, "checkpoint": max(0, int(checkpoint or 0)),
+        }
+        with self._background_lock:
+            self._background[request_id] = snapshot
+            self._publish_background()
+
+    def background_phase(self, request_id, phase):
+        if phase not in PHASE_TIMEOUTS:
+            raise ValueError(f"Unknown worker phase: {phase}")
+        with self._background_lock:
+            snapshot = self._background.get(request_id)
+            if snapshot is not None and phase != snapshot["phase"]:
+                self._background[request_id] = dict(snapshot, phase=phase, progress=None)
+                self._publish_background()
+
+    def background_advance(self, request_id, progress=None, *, checkpoint=None):
+        with self._background_lock:
+            snapshot = self._background.get(request_id)
+            if snapshot is None:
+                return
+            updated = dict(snapshot)
+            if progress is not None:
+                updated["progress"] = progress
+            if checkpoint is not None:
+                updated["checkpoint"] = max(updated.get("checkpoint", 0), int(checkpoint))
+            if updated != snapshot:
+                self._background[request_id] = updated
+                self._publish_background()
+
+    def background_idle(self, request_id):
+        with self._background_lock:
+            if request_id in self._background:
+                del self._background[request_id]
+                self._publish_background()
+
     def idle(self):
         self._publish({"generation": self.generation, "phase": "idle"})
 
 
 class PhaseWatchdog:
-    """Timeout one unchanged work boundary without treating liveness as progress."""
+    """Timeout unchanged work boundaries without treating liveness as progress."""
     def __init__(self, budgets=None, *, clock=time.monotonic):
         self.budgets = dict(PHASE_TIMEOUTS)
         if budgets is not None:
@@ -142,22 +196,20 @@ class PhaseWatchdog:
         if any(not math.isfinite(float(value)) or float(value) <= 0 for value in self.budgets.values()):
             raise ValueError("worker phase timeouts must be finite and positive")
         self.clock = clock
-        self.snapshot = None
-        self.since = None
-        self._token = None
+        self._lanes = {}
 
     @classmethod
     def from_environment(cls, **kwargs):
         return cls({phase: float(os.getenv(f"WHISPER_WATCHDOG_{phase.upper()}_SECONDS", default))
                     for phase, default in PHASE_TIMEOUTS.items()}, **kwargs)
 
-    def observe(self, snapshot, generation):
-        # Old-generation snapshots cannot revive attribution or its deadline.
+    def observe(self, snapshot, generation, *, lane="active"):
+        # Old-generation snapshots cannot revive attribution or their deadlines.
         if not isinstance(snapshot, dict) or snapshot.get("generation") != generation:
             return None
         phase = snapshot.get("phase")
         if phase == "idle":
-            self.snapshot, self.since, self._token = None, None, None
+            self._lanes.pop(lane, None)
             return None
         if phase not in self.budgets or not snapshot.get("request_id"):
             return None
@@ -165,18 +217,39 @@ class PhaseWatchdog:
                  phase, snapshot.get("unit"), snapshot.get("progress"),
                  snapshot.get("checkpoint", 0))
         now = self.clock()
-        if token != self._token:
-            self._token, self.since = token, now
-        self.snapshot = dict(snapshot)
-        if now - self.since >= self.budgets[phase]:
+        current = self._lanes.get(lane)
+        since = current["since"] if current is not None and current["token"] == token else now
+        current = {"token": token, "since": since, "snapshot": dict(snapshot)}
+        self._lanes[lane] = current
+        if now - since >= self.budgets[phase]:
             return dict(snapshot, reason="phase_timeout")
         return None
 
+    def observe_background(self, snapshots, generation):
+        """Observe each pending background request on its own independent deadline."""
+        snapshots = snapshots if isinstance(snapshots, dict) else {}
+        lanes = {("background", request_id) for request_id in snapshots}
+        for lane in list(self._lanes):
+            if isinstance(lane, tuple) and len(lane) == 2 and lane[0] == "background" and lane not in lanes:
+                self.observe({"generation": generation, "phase": "idle"}, generation, lane=lane)
+        failures = []
+        for request_id, snapshot in snapshots.items():
+            lane = ("background", request_id)
+            failure = self.observe(snapshot, generation, lane=lane)
+            if failure is not None:
+                failures.append((self._lanes[lane]["since"], failure))
+        return min(failures, key=lambda item: item[0], default=(None, None))[1]
+
     def view(self):
-        if self.snapshot is None:
+        if not self._lanes:
             return {"phase": "idle", "stalled_seconds": None, "timeout_seconds": None}
-        phase = self.snapshot["phase"]
-        return {"phase": phase, "stalled_seconds": max(0.0, round(self.clock() - self.since, 2)),
+        now = self.clock()
+        current = min(
+            self._lanes.values(),
+            key=lambda lane: lane["since"] + self.budgets[lane["snapshot"]["phase"]],
+        )
+        phase = current["snapshot"]["phase"]
+        return {"phase": phase, "stalled_seconds": max(0.0, round(now - current["since"], 2)),
                 "timeout_seconds": self.budgets[phase]}
 
 

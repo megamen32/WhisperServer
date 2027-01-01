@@ -171,3 +171,18 @@ Only durable progress advances the recovery watermark: source PCM is 1,
 completed global turns are 2, final audio context is 3, then each committed or
 replayed final ASR unit advances it. Preliminary ASR does not advance this
 watermark. Finalization is attributed even for an empty/silent audio plan.
+
+
+## Mesh Whisper and GigaAM sharing the web worker
+
+The mesh consumer sends one prepared `large-v3` WAV at a time per web worker.
+If a provider stream has no next event yet, its continuation waits outside the
+runnable queue so requests such as one-WAV `gigaam-v3` can reach their provider
+without waiting for Whisper to return text. After each validated, closed WAV,
+new arrivals take their normal FIFO turn before the Whisper continuation.
+There is no prefetch, replay or local fallback for the outstanding Whisper WAV.
+
+This removes head-of-line blocking in the web worker, not contention inside
+the compute provider. It does not interrupt an active GPU kernel or bypass
+CUDA Broker admission. End-to-end latency still depends on provider capacity;
+verify the ten-phrase latency target on the deployed image.
