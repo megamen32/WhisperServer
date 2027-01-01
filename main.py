@@ -1338,10 +1338,12 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                     'provisional': provisional, **extra}})
 
         def execution_phase(phase):
-            # The parallel diarizer must not overwrite another job's active worker snapshot.
+            # Parallel diarization belongs to this request, not the next active quantum.
             if threading.get_ident() == parallel_owner:
                 execution.enter(request_id, job_key, phase, unit=current_unit,
                                 checkpoint=durable_checkpoint)
+            else:
+                execution.background_phase(request_id, phase)
 
         def borrow_model(scope):
             nonlocal load_ms, cold_load
@@ -1513,8 +1515,11 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                     last_hook = {'time': 0.0, 'step': None}
                     def diarization_progress(step_name, step_artifact=None, file=None, total=None, completed=None):
                         check_cancel()
+                        progress = f'{step_name}:{completed}:{total}'
                         if threading.get_ident() == parallel_owner:
-                            execution.advance(progress=f'{step_name}:{completed}:{total}')
+                            execution.advance(progress=progress)
+                        else:
+                            execution.background_advance(request_id, progress=progress)
                         now = time.monotonic()
                         if (step_name != last_hook['step'] or now - last_hook['time'] >= .25
                                 or (total is not None and completed == total)):
@@ -1539,6 +1544,9 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                     if parallel_enabled:
                         placement_group = uuid4().hex
                         parallel_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='mesh-diarize')
+                        execution.background_enter(
+                            request_id, job_key, 'diarization', unit=current_unit,
+                            checkpoint=durable_checkpoint)
                         parallel_future = parallel_pool.submit(
                             diarize_audio, temp_path, vad_filter=vad_filter,
                             model_provider=diarization_model_provider, **hooks)
@@ -1610,6 +1618,7 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                 check_cancel()
                 turns = parallel_future.result()
                 parallel_future = None
+                execution.background_idle(request_id)
                 speaker_turns = (checkpoint_put(diarization_key, 'turns', {'turns': turns})['turns']
                                  if diarization_key else turns)
                 if diarization_key and checkpoint_store is not None:
@@ -1914,9 +1923,13 @@ def model_worker(request_queue, response_queue, stop_event, usage_dict, cancel_f
                 error_payload["retryable"] = e.retryable
             terminal_payload = error_payload
         finally:
-            if parallel_pool is not None:
-                parallel_cancel.set()
-                parallel_pool.shutdown(wait=True, cancel_futures=True)
+            try:
+                if parallel_pool is not None:
+                    parallel_cancel.set()
+                    parallel_pool.shutdown(wait=True, cancel_futures=True)
+            finally:
+                # Keep the separate watchdog deadline through blocking pool shutdown.
+                execution.background_idle(request_id)
             # Drop worker-local references before marking the cached
             # model idle so broker eviction can actually free VRAM.
             model = None
@@ -2184,6 +2197,18 @@ def _worker_execution_snapshot():
     return snapshot
 
 
+def _worker_background_snapshots():
+    shared = getattr(app.state, 'worker_execution_state', None)
+    if shared is None:
+        return {}
+    try:
+        snapshots = shared.get('background', {})
+    except (BrokenPipeError, ConnectionError, EOFError, OSError):
+        logger.warning('Worker background execution snapshots unavailable')
+        return {}
+    return snapshots if isinstance(snapshots, dict) else {}
+
+
 def _worker_health():
     process = getattr(app.state, 'model_process', None)
     running = bool(process is not None and process.is_alive())
@@ -2229,7 +2254,10 @@ async def _worker_supervisor(ctx):
         await asyncio.sleep(.2)
         process = app.state.model_process
         if process is not None and process.is_alive():
-            failure = watchdog.observe(_worker_execution_snapshot(), app.state.worker_generation)
+            generation = app.state.worker_generation
+            failure = watchdog.observe(_worker_execution_snapshot(), generation)
+            if failure is None:
+                failure = watchdog.observe_background(_worker_background_snapshots(), generation)
             if failure is not None:
                 stopped_failure = failure
                 app.state.worker_failure_reason = 'phase_timeout'
@@ -2315,7 +2343,9 @@ async def _worker_supervisor(ctx):
         if shared is None:
             shared = app.state.worker_execution_state = {}
         shared['snapshot'] = {'generation': app.state.worker_generation, 'phase': 'idle'}
+        shared['background'] = {}
         watchdog.observe(shared['snapshot'], app.state.worker_generation)
+        watchdog.observe_background({}, app.state.worker_generation)
         stopped_failure = None
         replacement = ctx.Process(target=model_worker, args=(request_queue, response_queue,
                                   app.state.stop_event, app.state.model_usage, app.state.job_cancel_flags, shared))

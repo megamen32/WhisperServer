@@ -94,7 +94,7 @@ def worker(tmp_path, monkeypatch):
             self.cancel_check = cancel_check
     monkeypatch.setattr(mesh_diarization, 'RemoteDiarizer', RemoteDiarizer)
 
-    def run(asr, diarize, **request):
+    def run(asr, diarize, *, execution_state=None, **request):
         monkeypatch.setattr(main, '_borrow_mesh_model', lambda name, request: asr)
         monkeypatch.setattr(main, 'diarize_audio', diarize)
         requests.put({'request_id': 'job', 'model': 'large-v3', 'audio_bytes': b'audio',
@@ -107,9 +107,58 @@ def worker(tmp_path, monkeypatch):
             return time.monotonic() > deadline or any(
                 'final' in item or 'error' in item for item in responses.queue)
         stop = SimpleNamespace(is_set=is_stopped)
-        main.model_worker(requests, responses, stop, {}, flags)
+        main.model_worker(requests, responses, stop, {}, flags, execution_state)
         return list(responses.queue)
     return SimpleNamespace(run=run, responses=responses, flags=flags, monkeypatch=monkeypatch)
+
+
+def test_pending_parallel_diarization_stays_visible_through_cancellation_cleanup(worker):
+    import sys
+
+    worker.monkeypatch.setitem(
+        sys.modules, 'gigaam_backend',
+        SimpleNamespace(cleanup_stale_chunk_plans=lambda *args: None))
+    entered, release = threading.Event(), threading.Event()
+
+    class ASR:
+        def transcribe(self, *args, **kwargs):
+            return iter([]), SimpleNamespace(language='en', language_probability=1.)
+
+    def diarize(path, vad_filter, model_provider, **kwargs):
+        with model_provider():
+            entered.set()
+            assert release.wait(3)
+        return [{'start': 0., 'end': 2., 'speaker': 'SPEAKER_00'}]
+
+    state = {'snapshot': {'generation': 0, 'phase': 'idle'}}
+    results = []
+    thread = threading.Thread(
+        target=lambda: results.append(worker.run(
+            ASR(), diarize, execution_state=state, web_job_key=('owner', 1))),
+        daemon=True)
+    thread.start()
+    assert entered.wait(2)
+    deadline = time.monotonic() + 2
+    while (state['snapshot'].get('phase') != 'idle'
+           or not state.get('background')):
+        assert time.monotonic() < deadline, state
+        time.sleep(.005)
+    pending = state['background']['job']
+    assert pending['request_id'] == 'job'
+    assert pending['job_key'] == ['owner', 1]
+    assert pending['phase'] == 'diarization'
+    assert pending['unit'] == 'global-diarization'
+
+    worker.flags[('owner', 1)] = True
+    time.sleep(.1)
+    assert thread.is_alive()
+    assert state['background']['job']['request_id'] == 'job'
+    release.set()
+    thread.join(4)
+    assert not thread.is_alive()
+    assert any(item.get('final') and item.get('error_code') == 'web_job_cancelled'
+               for item in results[0])
+    assert state['background'] == {}
 
 
 def test_stream_flushes_buffer_when_turns_arrive_without_another_segment(worker):
